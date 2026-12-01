@@ -1,0 +1,66 @@
+{
+  "Office_Products": {
+    "category": "Office_Products",
+    "counts": {
+      "train": 38924,
+      "valid": 4866,
+      "test": 4866
+    },
+    "catalog_items": 3444,
+    "depth": 3,
+    "hashes": {
+      "train": "7d02ec09b3d04b6ce1c1a0c68df5dd29810c1887655d90f60aad166adc48934e",
+      "valid": "a7d8f049ae425f413def22687cebcd172c65833633ff76dd3d90a83bca98234f",
+      "test": "c1967034e197a7837a8962f2556efaabc12eb5bb84e1fdc79cd0accbce71add5",
+      "info": "7e8bae0a051a377713364b9e669590f86feb869fc269157c64b2189c0f4bcfa4",
+      "index": "f599d2b858beb5a2f660d6253896746c25a65f3a7d0c2f3ae6fd4ec2091eebc8",
+      "items": "398cb2bb7868bedf2ed8ed6b24d25e172f21b7022554d1f8ea52200478494c1c"
+    },
+    "exact_example_overlap": {
+      "train-valid": 0,
+      "train-test": 0,
+      "valid-test": 0
+    },
+    "within_split_duplicates": {
+      "train": 1,
+      "valid": 0,
+      "test": 0
+    },
+    "collision_count": 15,
+    "ambiguous_sid_count": 15,
+    "metric_semantics": "SID retrieval; original mapping contains item collisions. Report unambiguous subset separately.",
+    "limits": "Audit verifies released splits; timestamps/original experimental provenance are not recoverable from these CSVs."
+  },
+  "Industrial_and_Scientific": {
+    "category": "Industrial_and_Scientific",
+    "counts": {
+      "train": 36259,
+      "valid": 4532,
+      "test": 4533
+    },
+    "catalog_items": 3670,
+    "depth": 3,
+    "hashes": {
+      "train": "da5f2af4f5047e18023dd4792f65a48bd7c8eab90447dd682fb48ca255d25f8c",
+      "valid": "12bbb02bced0bd754a8b4e0f9ca4086416e30d12b0b73a2c95e7b195dd67385a",
+      "test": "973dd1db4fd549f3f2b40a0f039dbae157ebb92c716197cc246401e4e82c3a46",
+      "info": "bdc51fd9636e361db095c84de4e2650b3dd9606812c92e7a01f3b77c5c1a84f7",
+      "index": "53f1aefbe8b8aa774326c122606c6525300c5a325e7b78817739d465aeb335f8",
+      "items": "937600c7a03652f55864a1d12d6e9fe8ca3e24ecc4e255a88216b25c5f949496"
+    },
+    "exact_example_overlap": {
+      "train-valid": 0,
+      "train-test": 0,
+      "valid-test": 0
+    },
+    "within_split_duplicates": {
+      "train": 3,
+      "valid": 0,
+      "test": 0
+    },
+    "collision_count": 16,
+    "ambiguous_sid_count": 15,
+    "metric_semantics": "SID retrieval; original mapping contains item collisions. Report unambiguous subset separately.",
+    "limits": "Audit verifies released splits; timestamps/original experimental provenance are not recoverable from these CSVs."
+  }
+}
