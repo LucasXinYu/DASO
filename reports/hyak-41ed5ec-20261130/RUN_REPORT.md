@@ -1,6 +1,6 @@
 # DASO public revision on Hyak: 41ed5ec
 
-**Status: preparing_environment.** Completed scientific training runs: 0/153.
+**Status: cpu_preflight_queued.** Completed scientific training runs: 0/153.
 This is a progress record unless the implemented-public-suite completion file is present.
 No scientific accuracy is claimed before GPU acceptance and complete evaluation.
 
@@ -12,13 +12,13 @@ No scientific accuracy is claimed before GPU acceptance and complete evaluation.
 - Every training uses one node and two NVIDIA L40S GPUs; effective batches, models,
   data, losses, seeds, and evaluation rules are unchanged.
 - One upstream controller runs tasks sequentially, reusing the four acceptance SFTs.
-- Slurm job 43663403: gpu-l40s-cse, normal QOS, two L40S, four CPUs, 128 GiB RAM.
+- Slurm job 43663597: gpu-l40s-cse, normal QOS, two L40S, four CPUs, 128 GiB RAM.
 - Requested wall time: 24 hours (the CSE account maximum), with a six-hour
   minimum allowing scheduler backfill to shorten the allocation. Krishna was first
   tested at its unlimited maximum, but all 42 account GPUs were in use; CSE had
   capacity within its quota. Saved checkpoints
   are resumed after a wall-time warning/requeue; capacity or code failures stop.
-- Queue snapshot: `43663403 PENDING (JobHeldAdmin) 1-00:00:00`.
+- Queue snapshot: `43663597 PENDING (Dependency) 1-00:00:00`.
 - CPU preflight: `not_yet_passed`. GPU acceptance: `not_yet_passed`.
 - Free-space floor: 120 GiB; three hours without workflow log progress also stops
   execution. Neither condition silently reduces the scientific protocol.
