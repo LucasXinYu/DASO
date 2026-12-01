@@ -20,3 +20,9 @@ temp/
 .coverage
 
 wandb/
+
+.venv/
+work/
+*.safetensors
+*.pt
+*.bin

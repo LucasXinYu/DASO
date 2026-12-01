@@ -19,7 +19,6 @@ import transformers
 from torch.optim.lr_scheduler import LambdaLR
 import json
 import torch.nn as nn
-import bitsandbytes as bnb
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from data import D3Dataset, SFTData, SidSFTDataset, SidItemFeatDataset, FusionSeqRecDataset, PreferenceSFTDataset, UserPreference2sidSFTDataset, TitleHistory2SidSFTDataset
 import random
@@ -112,6 +111,8 @@ def train(
     resume_from_checkpoint: str = None,  # either training checkpoint or final adapter
     category: str="",
     train_from_scratch: bool = False,
+    lr_scheduler_type: str = "linear",
+    gradient_checkpointing: bool = False,
     sid_index_path: str = "",
     item_meta_path: str = "",
 ):
@@ -152,6 +153,7 @@ def train(
     tokenizer.pad_token_id = tokenizer.eos_token_id
     tokenizer.padding_side = "left"
     
+    original_vocab_size = len(tokenizer)
     if sid_index_path and os.path.exists(sid_index_path):
         print(f"Loading index from {sid_index_path}")
         token_extender = TokenExtender(
@@ -240,6 +242,9 @@ def train(
             per_device_eval_batch_size=micro_batch_size,
             gradient_accumulation_steps=gradient_accumulation_steps,
             warmup_steps=20,
+            lr_scheduler_type=lr_scheduler_type,
+            gradient_checkpointing=gradient_checkpointing,
+            gradient_checkpointing_kwargs={"use_reentrant": False},
             num_train_epochs=num_epochs,
             learning_rate=learning_rate,
             bf16=True,

@@ -1,3 +1,35 @@
+# DASO: revision experiments and collaborator handoff
+
+**补充实验入口是下面这套 revision 流程。原来的 `rl.py --daso` 只是 Sibling-GRPO 别名，不等于论文里的 DASO；不要用旧 launcher 跑新消融。**
+
+本次交接已实现公共数据上的 **153 次训练 +4 个独立训练 pilot**，并复用4个共享 SFT checkpoint；包含八组组件组合、三种分配策略对照、末层 guidance/归一化对照、OPSD-SID、采样诊断、计算预算对比及三训练种子统计。详细任务、设置、待检验 claim 和代码边界见 [实验清单](revision/EXPERIMENTS.md)。
+
+**这不是全部 reviewer 要求都已实现。** LUFFY/BREAD/Prefix-RFT/full V-STAR 的完整 SID 适配、内部数据实验和 E8 扩展仍缺；不能把简化控制组冒充这些方法。公开代码与论文的差异、未知历史设置及 SID 碰撞详见 [UNCONFIRMED.md](revision/UNCONFIRMED.md)。
+
+## 给同事 agent 的完整入口
+
+```bash
+git clone https://github.com/LucasXinYu/DASO.git
+cd DASO
+git rev-parse HEAD
+bash revision/bootstrap.sh
+.venv/bin/python -m revision.workflow audit
+.venv/bin/python -m revision.smoke
+.venv/bin/python -m revision.workflow plan --work-dir /PERSISTENT/daso-plan
+# 在分配好的单节点GPU环境验收；8换成实际支持的GPU数
+.venv/bin/python -m revision.workflow acceptance --work-dir /PERSISTENT/daso-acceptance --gpus 8
+# 通过验收后跑全部已实现的公共任务，自动复用acceptance中的SFT
+.venv/bin/python -m revision.workflow run --work-dir /PERSISTENT/daso-scientific --gpus 8 --acceptance /PERSISTENT/daso-acceptance
+```
+
+`/PERSISTENT` 必须换成真实持久化路径。需要Linux/Python3.11、bf16 GPU与模型下载网络。1/2/4/8卡按显存和分配选择；DDP每卡保留完整模型/优化器/参考模型，增加卡数不解决单卡显存不足。没有原SFT时，验收先构建4个共享SFT，包含完整训练成本。科学结果须在验收后才产生。
+
+不要求HF写入token或W&B账户。模型和数据保留下载能力；checkpoint、原始预测留服务器，轻量报告和文件索引交回同一GitHub。单项命令、中断恢复、输出位置、结果检查、GitHub提交和服务器保管说明都在 [revision/START.md](revision/START.md)。只保留本仓库这一套交接实现，不另建W2版本。
+
+## 原始公开代码说明（历史入口）
+
+以下内容保留用于追溯原始发布，不是本次补实验的启动命令。
+
 # Difficulty-Aware Semantic-ID Optimization for Generative Recommendation
 
 Official code release for the paper **Difficulty-Aware Semantic-ID Optimization for Generative Recommendation (DASO)**.
