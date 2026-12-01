@@ -1,6 +1,6 @@
 # DASO public revision on Hyak: 41ed5ec
 
-**Status: cpu_preflight_queued.** Completed scientific training runs: 0/153.
+**Status: cpu_preflight_running.** Completed scientific training runs: 0/153.
 This is a progress record unless the implemented-public-suite completion file is present.
 No scientific accuracy is claimed before GPU acceptance and complete evaluation.
 
