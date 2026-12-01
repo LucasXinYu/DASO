@@ -1,0 +1,13 @@
+{
+  "status": "preparing_environment",
+  "job_id": "43663403",
+  "report_job_id": "43663437",
+  "source_commit": "41ed5ec4ba9f0669b9257db89687351b424271b4",
+  "account": "gpu-l40s-cse",
+  "gpus": 2,
+  "gpu_type": "L40S",
+  "wall_limit_hours": 24,
+  "time_min_hours": 6,
+  "data_audit": "passed",
+  "gpu_acceptance": "not_started"
+}
