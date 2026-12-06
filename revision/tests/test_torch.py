@@ -2,7 +2,7 @@ import random,unittest
 try:
  import torch
  from transformers import Qwen2Config,Qwen2ForCausalLM
- from revision.modeling import SIDEngine,surrogate
+ from revision.modeling import SIDEngine,surrogate,luffy_surrogate
  HAS_TORCH=True
 except ImportError:HAS_TORCH=False
 
@@ -38,5 +38,18 @@ class TorchTests(unittest.TestCase):
         loss.backward();self.assertTrue(any(p.grad is not None for p in model.parameters()))
         ranked=e.beam(model,'prompt',50);self.assertEqual(len(ranked),50)
         self.assertEqual(e.sample(model,'prompt',cat[0],kind='guided'),[cat[0]])
+        for v in ('luffy_sid','prefix_rft_sid','bread_sid','g2rpo_a_sid','raw_stats','grpo_g25'):
+            raw,grp,frc,rs,adv,pln=e.group(model,'prompt',cat[0],controls()[v],random.Random(42),
+                                           state={'step':0,'max_steps':600,'g2rpo_ell':2.0})
+            self.assertEqual(len(set(grp)),controls()[v]['group_size'])
+            self.assertEqual(len(adv),controls()[v]['group_size'])
+    def test_luffy_policy_shaping_gradient(self):
+        # f(p)=p/(p+gamma) with gamma=0.1 upweights low-prob tokens relative to near-certain tokens.
+        lp=torch.tensor([[-3.0,-0.05],[-1.0,-1.0]],requires_grad=True)
+        loss,_,_=luffy_surrogate(lp,lp.detach(),lp.detach(),torch.tensor([1.0,-1.0]),
+                                 torch.tensor([True,False]),beta=0.0,gamma=0.1)
+        loss.backward()
+        self.assertLess(float(lp.grad[0,0]),0.0)  # Increases log-prob on positive-advantage off-policy token.
+        self.assertGreater(abs(float(lp.grad[0,0])),abs(float(lp.grad[0,1])))  # Stronger on low-prob token.
 
 if __name__=='__main__':unittest.main()

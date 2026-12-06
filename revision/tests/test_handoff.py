@@ -1,11 +1,39 @@
 import tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
-from revision.core import write,read,sha
-from revision.workflow import seal,verify,source_hashes
+from revision.core import write,read,sha,prune_checkpoints
+from revision.workflow import seal,verify,source_hashes,finalize_run
 from revision.locking import WorkLock
 
 class HandoffTests(unittest.TestCase):
+    def test_compact_checkpoint_pruning(self):
+        with tempfile.TemporaryDirectory() as d:
+            run=Path(d)/'run'
+            for step in (100,200,300):
+                cp=run/f'checkpoint-{step}';cp.mkdir(parents=True)
+                (cp/'model.safetensors').write_bytes(b'w')
+                (cp/'optimizer.pt').write_bytes(b'opt')
+                (cp/'scheduler.pt').write_bytes(b'sched')
+                (cp/'rng_state_0.pth').write_bytes(b'rng')
+            # Mid-training: newest keeps full optimizer/RNG state; retained step keeps weights only; others deleted.
+            prune_checkpoints(run,retain_steps=[100],keep_latest_state=True)
+            self.assertTrue((run/'checkpoint-100'/'model.safetensors').exists())
+            self.assertFalse((run/'checkpoint-100'/'optimizer.pt').exists())
+            self.assertFalse((run/'checkpoint-100'/'rng_state_0.pth').exists())
+            self.assertFalse((run/'checkpoint-200').exists())
+            self.assertTrue((run/'checkpoint-300'/'optimizer.pt').exists())
+            # End of training: strip optimizer from latest too.
+            prune_checkpoints(run,retain_steps=[100],keep_latest_state=False)
+            self.assertTrue((run/'checkpoint-100'/'model.safetensors').exists())
+            self.assertFalse((run/'checkpoint-300').exists())
+            # Post-eval finalization records hashes, removes intermediate dirs, and seals cleanly.
+            (run/'final').mkdir();(run/'final'/'model.safetensors').write_bytes(b'final')
+            write(run/'complete.json',{'checkpoint_files':{'final/model.safetensors':sha(run/'final'/'model.safetensors')},
+                'intermediate_files':{'checkpoint-100/model.safetensors':sha(run/'checkpoint-100'/'model.safetensors')}})
+            finalize_run(run,storage_mode='compact')
+            self.assertFalse((run/'checkpoint-100').exists())
+            self.assertTrue((run/'pruned-checkpoints.json').exists())
+            verify(run)
     def test_controller_lock(self):
         with tempfile.TemporaryDirectory() as d:
             with WorkLock(d):
