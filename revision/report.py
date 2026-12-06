@@ -1,7 +1,7 @@
 """Export lightweight reviewed evidence. Never upload weights, raw histories or credentials."""
 import csv,json,math,statistics,subprocess
 from pathlib import Path
-from .core import read,write,sha
+from .core import read,write,sha,sid
 
 
 def paired_interval(a,b):
@@ -17,20 +17,24 @@ def export(work,repo):
     from .workflow import verify,inventory
     work=Path(work);repo=Path(repo);verify(work)
     completion=read(work/'completion.json')
-    if completion['status']!='implemented_public_suite_complete':raise ValueError('Suite not complete')
+    if completion['status'] not in ('implemented_public_suite_complete','staged_suite_complete'):
+        raise ValueError('Suite not complete')
     identity=read(work/'identity.json')
     for f in (work/'sft').glob('*/external.json'):
         external=read(f)
         for name,h in external['files'].items():
             if sha(Path(external['path'])/name)!=h:raise ValueError('Shared SFT changed: '+str(f))
-    rows=[];file_index={};paired={}
-    for item in inventory():
+    items=completion.get('items') or inventory()
+    rows=[];file_index={};paired={};fieldnames=[]
+    for item in items:
         name=f"{item['category']}-{item['size']}-{item['variant']}-{item['seed']}"
         run=work/'runs'/name;verify(run)
         score=read(work/'predictions'/(name+'.score.json'))
         pred=work/'predictions'/(name+'.jsonl')
         if score['engineering'] or sha(pred)!=score['predictions_sha256']:raise ValueError('Invalid scientific prediction evidence')
-        row={**item,**{k:score[k] for k in ('n','hr5','ndcg5','hr10')},'metric_semantics':score['metric_semantics']}
+        row={**item,**{k:score[k] for k in ('n','hr5','ndcg5','hr10')},**(score.get('level_recall') or {}),'metric_semantics':score['metric_semantics']}
+        for k in row:
+            if k not in fieldnames: fieldnames.append(k)
         rows.append(row)
         for metric in ('hr5','ndcg5','hr10'):
             paired.setdefault((item['category'],item['size'],metric,item['variant']),{})[item['seed']]=score[metric]
@@ -39,18 +43,32 @@ def export(work,repo):
     summary=[]
     for (cat,size,metric,variant),values in paired.items():
         summary.append({'category':cat,'size':size,'metric':metric,'variant':variant,
-                        'mean':statistics.mean(values.values()),'sample_std':statistics.stdev(values.values()),'seeds':sorted(values)})
+                        'mean':statistics.mean(values.values()),
+                        'sample_std':statistics.stdev(values.values()) if len(values)>=2 else None,
+                        'seeds':sorted(values)})
     contrasts=[]
-    for cat in identity['protocol']['datasets']:
-        for size in ('1.5B','3B'):
-            for metric in ('hr5','ndcg5','hr10'):
-                contrasts.append({'category':cat,'size':size,'metric':metric,
-                    'contrast':'Full DASO minus GRPO + both',**paired_interval(paired[(cat,size,metric,'g1p1a1')],paired[(cat,size,metric,'g0p1a1')])})
-    session=sha(work/'identity.json')[:16];dest=repo/'reports'/session
+    seen_pairs=sorted({(x['category'],x['size']) for x in items})
+    competitors=(('g0p0a0','GRPO'),('g0p1a1','GRPO + both'),('opsd_sid','OPSD-SID'),
+                 ('luffy_sid','LUFFY-SID'),('prefix_rft_sid','Prefix-RFT-SID'),
+                 ('bread_sid','BREAD-SID'),('g2rpo_a_sid','G2RPO-A-SID'),
+                 ('grpo_g25','GRPO (G=25)'),('raw_stats','DASO raw-only stats'),('sft_continue','SFT continue'))
+    for cat,size in seen_pairs:
+        for metric in ('hr5','ndcg5','hr10'):
+            daso=paired.get((cat,size,metric,'g1p1a1'),{})
+            for comp,label in competitors:
+                other=paired.get((cat,size,metric,comp),{})
+                common=sorted(set(daso)&set(other))
+                if len(common)>=3:
+                    contrasts.append({'category':cat,'size':size,'metric':metric,
+                        'contrast':f'Full DASO minus {label}',
+                        **paired_interval({s:daso[s] for s in common},{s:other[s] for s in common})})
+    base_id=sha(work/'identity.json')[:16]
+    session=f"{base_id}-{completion['suite']}" if completion.get('suite') else base_id
+    dest=repo/'reports'/session
     if dest.exists():raise ValueError('Report exists; do not overwrite reviewed results: '+str(dest))
     dest.mkdir(parents=True)
     with (dest/'scores.csv').open('w',newline='') as f:
-        writer=csv.DictWriter(f,fieldnames=list(rows[0]));writer.writeheader();writer.writerows(rows)
+        writer=csv.DictWriter(f,fieldnames=fieldnames);writer.writeheader();writer.writerows(rows)
     write(dest/'seed-summary.json',summary);write(dest/'paired-contrasts.json',contrasts)
     write(dest/'protocol-and-provenance.json',identity);write(dest/'completion.json',completion)
     write(dest/'server-artifacts.json',{'root':str(work),'files':file_index,'shared_sft':[read(f) for f in (work/'sft').glob('*/external.json')],'remote_uploaded':False})
@@ -67,7 +85,9 @@ def export(work,repo):
         for journal in f.parent.glob('groups-rank*.jsonl'):
             with journal.open() as stream:
                 for line in stream:
-                    event=json.loads(line);groups+=1;guided+=sum(j>0 for j in event['forced']);terminal+=sum(j==3 for j in event['forced'])
+                    event=json.loads(line);groups+=1
+                    m=len(sid(event['target']))
+                    guided+=sum(j>0 for j in event['forced']);terminal+=sum(j==m for j in event['forced'])
                     for k,v in event['cost'].items():totals[k]=totals.get(k,0)+v
         steady=[x['seconds'] for x in cost['steps'] if x['step']>20]
         cost['steady_step_seconds_mean']=statistics.mean(steady) if steady else None
@@ -78,13 +98,13 @@ def export(work,repo):
     for f in (work/'pilots').glob('*/cost.json'):write(dest/'pilots'/f.parent.name/'cost.json',read(f))
     (dest/'RESULTS.md').write_text('''# DASO public revision results
 
-Status: implemented public suite completed; full reviewer program is NOT complete.
+Status: '''+completion['status']+''' (suite: '''+str(completion.get('suite','unspecified'))+''').
 
 Fill before submitting:
 - Actual code commit and any fixes; environment lock and GPU type/count.
-- Main findings, negative/null results, paired-seed uncertainty, limitations.
+- Main findings, negative/null results, paired-seed uncertainty, per-level recall (`lv0..lv{M-1}`), and stratified breakdowns.
 - Colliding SIDs: distinguish SID retrieval from exact-item metrics; inspect unambiguous-target subset.
-- E1 faithful LUFFY/BREAD/Prefix-RFT/full V-STAR, internal replication, and E8 remain outside this implemented suite.
+- `opsd_sid`, `luffy_sid`, `prefix_rft_sid`, `bread_sid`, and `g2rpo_a_sid` are declared SID adaptations (see `revision/UNCONFIRMED.md`); full V-STAR (value model + search), proprietary internal replication, and external E8 datasets remain separate unless explicitly run and reported.
 - Server/storage identifier, absolute work root, retention owner, retention deadline, existing backup (or explicitly none), authorized retrieval instructions.
 - Pilot budget, realized cost, incomplete budget comparisons and whether the 600-step cap was reached.
 

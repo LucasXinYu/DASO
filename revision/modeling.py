@@ -9,6 +9,7 @@ class SIDEngine:
         self.tokenizer=tokenizer; self.catalog=list(catalog); self.max_prompt=max_prompt;self.temperature=temperature
         self.ids={}
         self.next={}
+        self.subtree_counts={}
         for path in self.catalog:
             ids=[]
             for token in path:
@@ -16,11 +17,17 @@ class SIDEngine:
                 if len(encoded)!=1 or tokenizer.convert_ids_to_tokens(encoded[0])!=token:
                     raise ValueError('SFT tokenizer lacks atomic SID token: '+token)
                 ids.extend(encoded)
-            self.ids[path]=tuple(ids)
-            for i in range(len(ids)): self.next.setdefault(tuple(ids[:i]),set()).add(ids[i])
+            tids=tuple(ids)
+            self.ids[path]=tids
+            for i in range(len(ids)):
+                pre=tids[:i]
+                self.next.setdefault(pre,set()).add(ids[i])
+                self.subtree_counts[pre]=self.subtree_counts.get(pre,0)+1
+            self.subtree_counts[tids]=1
         self.next={k:sorted(v) for k,v in self.next.items()}
         self.reverse={v:k for k,v in self.ids.items()};self.m=len(next(iter(self.ids.values())))
         self.cost={'raw_tokens':0,'guided_tokens':0,'raw_attempts':0,'guided_attempts':0,'duplicate_retries':0,'guided_fallbacks':0}
+        self.last_off_policy=[]
 
     def encode(self,prompt):
         return self.tokenizer.encode(prompt,add_special_tokens=False)[-self.max_prompt:]
@@ -46,19 +53,61 @@ class SIDEngine:
     def ids_prefix(self,prefix):
         return [self.tokenizer.encode(t,add_special_tokens=False)[0] for t in prefix]
 
-    def group(self,model,prompt,target,control,rng):
+    def _bread_group(self,model,prompt,raw,target):
+        g,m=len(raw),self.m
+        if target in raw or m<=1: return list(raw),[0]*g,[]
+        lo,hi=1,m-1; best_mixed=None; best_hit=None; deepest=None
+        while lo<=hi:
+            j=(lo+hi)//2
+            pre_ids=tuple(self.ids_prefix(target[:j]))
+            cap=min(g,self.subtree_counts.get(pre_ids,0))
+            branched=[]; seen=set()
+            if cap>0:
+                for x in self.sample(model,prompt,target[:j],kind='guided',count=cap):
+                    if x not in seen: branched.append(x); seen.add(x)
+                retries=0
+                while len(branched)<cap and retries<128:
+                    x=self.sample(model,prompt,target[:j],kind='guided')[0]; retries+=1
+                    if x not in seen: branched.append(x); seen.add(x)
+                self.cost['duplicate_retries']+=retries
+            fill=[x for x in raw if x not in seen][:g-len(branched)]
+            cand=branched+fill; cforced=[j]*len(branched)+[0]*len(fill); cplan=[j]*len(branched)
+            entry=(j,cand,cforced,cplan)
+            if deepest is None or j>deepest[0]: deepest=entry
+            hits=sum(x==target for x in branched)
+            if 0<hits<len(branched): best_mixed=entry; hi=j-1
+            elif branched and hits==len(branched): best_hit=entry; hi=j-1
+            else: lo=j+1
+        chosen=best_mixed or best_hit or deepest
+        return (chosen[1],chosen[2],chosen[3]) if chosen else (list(raw),[0]*g,[])
+
+    def group(self,model,prompt,target,control,rng,state=None):
+        g=control.get('group_size',16)
         raw=[]; seen=set()
-        for x in self.sample(model,prompt,count=16):
+        for x in self.sample(model,prompt,count=g):
             if x not in seen:raw.append(x);seen.add(x)
         retries=0
-        while len(raw)<16 and retries<128:
+        while len(raw)<g and retries<128:
             x=self.sample(model,prompt)[0];retries+=1
             if x not in seen:raw.append(x);seen.add(x)
         self.cost['duplicate_retries']+=retries
-        if len(raw)!=16:raise RuntimeError('Cannot draw 16 unique raw SIDs within retry limit; no silent beam fallback')
-        levels=allocation(raw,target,control,rng)
-        weakest=sorted(range(16),key=lambda i:(depth(raw[i],target),i))[:len(levels)]
-        group=list(raw); forced=[0]*16; accepted=[]
+        if len(raw)!=g:raise RuntimeError(f'Cannot draw {g} unique raw SIDs within retry limit; no silent beam fallback')
+        self.last_off_policy=[False]*g
+        stats_mode=control.get('stats_mode','active' if control['active_only'] else 'full')
+        if control['objective']=='luffy':
+            group=list(raw); forced=[0]*g; levels=[]
+            if target not in group:
+                slot=min(range(g),key=lambda i:(depth(group[i],target),i))
+                group[slot]=target; self.last_off_policy[slot]=True; levels=[self.m]
+            rs=rewards(group,target,False); adv=advantages(rs,forced,self.m,False,'full')
+            return raw,group,forced,rs,adv,levels
+        if control['guidance'] and control['allocation']=='bread_eas':
+            group,forced,levels=self._bread_group(model,prompt,raw,target)
+            rs=rewards(group,target,control['prefix']); adv=advantages(rs,forced,self.m,control['active_only'],stats_mode)
+            return raw,group,forced,rs,adv,levels
+        levels=allocation(raw,target,control,rng,state=state)
+        weakest=sorted(range(g),key=lambda i:(depth(raw[i],target),i))[:len(levels)]
+        group=list(raw); forced=[0]*g; accepted=[]
         for slot,j in zip(weakest,levels):
             forbidden=set(group);forbidden.remove(group[slot]);candidate=None
             # Full guidance has one possible completion; do not issue 128 identical attempts.
@@ -68,7 +117,7 @@ class SIDEngine:
                 self.cost['duplicate_retries']+=1
             if candidate is None:self.cost['guided_fallbacks']+=1;continue
             group[slot]=candidate;forced[slot]=j;accepted.append(j)
-        rs=rewards(group,target,control['prefix']); adv=advantages(rs,forced,self.m,control['active_only'])
+        rs=rewards(group,target,control['prefix']); adv=advantages(rs,forced,self.m,control['active_only'],stats_mode)
         return raw,group,forced,rs,adv,levels
 
     def distribution(self,model,prompt,paths):
@@ -118,3 +167,16 @@ def surrogate(current, old, reference, advantage, mask, beta=.001, clip=.2):
     denom=mask.sum(-1).clamp_min(1)
     loss=((token*mask).sum(-1)/denom).mean()
     return loss, ((kl*mask).sum()/mask.sum().clamp_min(1)), (((ratio-1).abs()>clip)*mask).sum()/mask.sum().clamp_min(1)
+
+
+def luffy_surrogate(current, old, reference, advantage, off_policy, beta=.001, clip=.2, gamma=.1):
+    """Mixed-policy GRPO with LUFFY policy shaping f(p)=p/(p+gamma) on off-policy traces (arXiv:2504.14945)."""
+    on=(~off_policy).float()[:,None]; off=off_policy.float()[:,None]
+    ratio=(current-old).exp(); a=advantage[:,None]
+    kl=(reference-current).exp()-(reference-current)-1
+    on_tok=-torch.minimum(ratio*a,ratio.clamp(1-clip,1+clip)*a)+beta*kl
+    p=current.exp(); shaped=p/(p+gamma)
+    off_tok=-shaped*a
+    loss=(on*on_tok+off*off_tok).mean()
+    on_count=on.expand_as(current).sum().clamp_min(1)
+    return loss, (kl*on).sum()/on_count, (((ratio-1).abs()>clip)*on).sum()/on_count

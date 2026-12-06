@@ -8,9 +8,9 @@ from pathlib import Path
 import numpy as np
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments, TrainerCallback, set_seed
-from .core import read,write,sha,audit_control
+from .core import read,write,sha,audit_control,prune_checkpoints,update_g2rpo_ell
 from .data_io import catalog,files,rows,prompt
-from .modeling import SIDEngine,surrogate
+from .modeling import SIDEngine,surrogate,luffy_surrogate
 
 
 class RecordDataset(torch.utils.data.Dataset):
@@ -57,9 +57,47 @@ class JournalRecovery(TrainerCallback):
         tmp.replace(self.path)
 
 
+class CompactCheckpoints(TrainerCallback):
+    """Keep full optimizer/RNG state only on the newest checkpoint; retain weights-only at retain_steps."""
+    def __init__(self,out,retain_steps):self.out=Path(out);self.retain_steps=list(retain_steps)
+    def on_save(self,args,state,control,**kw):
+        if state.is_world_process_zero:
+            prune_checkpoints(self.out,retain_steps=self.retain_steps,keep_latest_state=True)
+
+
+class G2RPOACallback(TrainerCallback):
+    """Synchronize batch-mean reward across ranks and adapt global guidance length ell (G2RPO-A)."""
+    def __init__(self,out,controller,max_depth,window):
+        self.path=Path(out)/'g2rpo_state.json';self.controller=controller
+        self.max_depth=max_depth;self.window=window;self.records=[]
+    def on_train_begin(self,args,state,control,**kw):
+        if self.path.exists():
+            old=read(self.path)
+            self.records=[x for x in old['steps'] if x['step']<=state.global_step]
+            self.controller['history']=[x['reward'] for x in self.records]
+            self.controller['ell']=self.records[-1]['ell'] if self.records else float(self.max_depth)
+        else:
+            self.records=[];self.controller['history']=[];self.controller['ell']=float(self.max_depth)
+        self.controller['step_hits']=[]
+    def on_step_end(self,args,state,control,**kw):
+        hits=self.controller['step_hits'];total=float(sum(hits));count=float(len(hits))
+        self.controller['step_hits']=[]
+        if torch.distributed.is_initialized():
+            t=torch.tensor([total,count],device=args.device,dtype=torch.float64)
+            torch.distributed.all_reduce(t,op=torch.distributed.ReduceOp.SUM)
+            total,count=float(t[0].item()),float(t[1].item())
+        rk=total/count if count>0 else 0.0
+        ell=update_g2rpo_ell(self.controller['ell'],rk,self.controller['history'],self.max_depth,self.window)
+        self.controller['history'].append(rk);self.controller['ell']=ell
+        self.records.append({'step':state.global_step,'reward':rk,'ell':ell})
+        if state.is_world_process_zero:
+            write(self.path,{'max_depth':self.max_depth,'window':self.window,'steps':self.records})
+
+
 class DASOTrainer(Trainer):
-    def __init__(self,*args,engine,reference,control,recipe,**kw):
+    def __init__(self,*args,engine,reference,control,recipe,g2rpo_state=None,**kw):
         super().__init__(*args,**kw);self.engine=engine;self.reference=reference;self.experiment_control=control;self.recipe=recipe
+        self.g2rpo_state=g2rpo_state
         if self.reference is not None:
             self.reference.to(self.args.device).eval()
             for p in self.reference.parameters():p.requires_grad_(False)
@@ -73,8 +111,22 @@ class DASOTrainer(Trainer):
         # No dropout drift between rollout, old/reference scores and differentiable scores.
         model.eval()
         before=dict(self.engine.cost)
-        raw,group,forced,rs,advs,planned=self.engine.group(bare,text,target,c,random)
         device=self.args.device
+        if c['objective']=='sft':
+            loss=-self.engine.logps(model,text,[target]).mean()
+            event={'step':self.state.global_step,'row_id':r['id'],'user':r['user'],
+                   'planned_guidance':[],'forced':[0],'off_policy':[True],'rewards':[],'advantages':[],
+                   'raw':[],'final':[''.join(target)],'target':''.join(target),
+                   'kl':0.0,'clipped_fraction':0.0,'active_tokens':float(self.engine.m),
+                   'cost':{k:v-before[k] for k,v in self.engine.cost.items()}}
+            with self.events.open('a') as f:f.write(json.dumps(event)+'\n')
+            return loss
+        st={'step':self.state.global_step,'max_steps':self.args.max_steps,
+            'g2rpo_ell':self.g2rpo_state['ell'] if self.g2rpo_state is not None else float(self.engine.m-1)}
+        raw,group,forced,rs,advs,planned=self.engine.group(bare,text,target,c,random,state=st)
+        off_policy=list(self.engine.last_off_policy)
+        if self.g2rpo_state is not None:
+            self.g2rpo_state['step_hits'].append(sum(x==target for x in raw)/len(raw))
         mask=torch.tensor([[float(j>=n) for j in range(self.engine.m)] for n in forced],device=device)
         if c['objective']=='opsd':
             teacher_text=text+'Training target SID: '+''.join(target)+'\nPredict the next item SID:\n'
@@ -82,6 +134,15 @@ class DASOTrainer(Trainer):
             student=self.engine.distribution(model,text,group)
             losses=[(t.exp()*(t-s)).sum() for tr,sr in zip(teach,student) for (t,_),(s,_) in zip(tr,sr)]
             loss=torch.stack(losses).mean();kl=loss.detach();clipped=loss.detach()*0
+        elif c['objective']=='luffy':
+            with torch.no_grad():
+                old=self.engine.logps(bare,text,group)
+                ref=self.engine.logps(self.reference,text,group)
+            current=self.engine.logps(model,text,group)
+            off_t=torch.tensor(off_policy,device=device,dtype=torch.bool)
+            loss,kl,clipped=luffy_surrogate(current,old,ref,torch.tensor(advs,device=device),off_t,
+                                            beta=self.recipe['beta'],clip=self.recipe['prospective']['clip'],
+                                            gamma=c['off_policy_gamma'])
         else:
             with torch.no_grad():
                 old=self.engine.logps(bare,text,group)
@@ -94,10 +155,11 @@ class DASOTrainer(Trainer):
             anchor=-self.engine.logps(model,text,[target]).mean()
             loss=loss+c['anchor']*anchor
         event={'step':self.state.global_step,'row_id':r['id'],'user':r['user'],
-               'planned_guidance':planned,'forced':forced,'rewards':rs,'advantages':advs,
+               'planned_guidance':planned,'forced':forced,'off_policy':off_policy,'rewards':rs,'advantages':advs,
                'raw':[''.join(x) for x in raw],'final':[''.join(x) for x in group],
                'target':''.join(target),'kl':float(kl.detach()),'clipped_fraction':float(clipped.detach()),
                'active_tokens':float(mask.sum()),'cost':{k:v-before[k] for k,v in self.engine.cost.items()}}
+        if self.g2rpo_state is not None: event['g2rpo_ell']=st['g2rpo_ell']
         with self.events.open('a') as f:f.write(json.dumps(event)+'\n')
         return loss
 
@@ -108,18 +170,22 @@ def run(a):
     if a.engineering and cfg['steps']>2:raise ValueError('Engineering run must have at most two updates')
     world=int(os.environ.get('WORLD_SIZE','1'));batch=protocol['prospective']['prompt_batch']
     if batch%world:raise ValueError('GPU count must divide effective prompt batch 32')
+    storage_mode=cfg.get('storage_mode','compact');retain_steps=cfg.get('retain_steps',[])
     out=Path(cfg['output']);out.mkdir(parents=True,exist_ok=True)
     if (out/'complete.json').exists():
         done=read(out/'complete.json')
         if done['config_sha256']!=sha(a.config) or done['steps']!=cfg['steps']:raise ValueError('Completed run identity mismatch')
         for name,h in done['checkpoint_files'].items():
             if sha(out/name)!=h:raise ValueError('Completed checkpoint integrity failure')
+        if not (out/'pruned-checkpoints.json').exists():
+            for name,h in done.get('intermediate_files',{}).items():
+                if sha(out/name)!=h:raise ValueError('Intermediate checkpoint integrity failure')
         return
     set_seed(cfg['seed']);dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32
     tokenizer=AutoTokenizer.from_pretrained(cfg['sft'])
     tokenizer.pad_token=tokenizer.eos_token
     model=AutoModelForCausalLM.from_pretrained(cfg['sft'],torch_dtype=dtype,attn_implementation='sdpa')
-    ref=AutoModelForCausalLM.from_pretrained(cfg['sft'],torch_dtype=dtype,attn_implementation='sdpa') if c['objective']=='grpo' else None
+    ref=AutoModelForCausalLM.from_pretrained(cfg['sft'],torch_dtype=dtype,attn_implementation='sdpa') if c['objective'] in ('grpo','luffy') else None
     fs=files(cfg['repo'],cfg['category']);engine=SIDEngine(tokenizer,catalog(fs['info']),protocol['prospective']['max_prompt_tokens'])
     dataset=RecordDataset(fs['train'])
     if a.engineering:dataset.records=sorted(dataset.records,key=lambda r:len(r["history"]),reverse=True)[:max(batch,2)]
@@ -131,16 +197,33 @@ def run(a):
         logging_steps=1,report_to='none',remove_unused_columns=False,seed=cfg['seed'],data_seed=cfg['seed'],
         gradient_checkpointing=True,gradient_checkpointing_kwargs={'use_reentrant':False},
         ddp_find_unused_parameters=False,dataloader_num_workers=0,optim='adamw_torch',save_safetensors=True)
+    cbs=[Timing(out),JournalRecovery(out,args.process_index)]
+    if storage_mode=='compact' and not a.engineering:
+        cbs.append(CompactCheckpoints(out,retain_steps))
+    g2rpo_state=None
+    if c['allocation']=='g2rpo_a':
+        g2rpo_state={'ell':float(engine.m-1),'history':[],'step_hits':[]}
+        cbs.append(G2RPOACallback(out,g2rpo_state,engine.m-1,c['history_window']))
     trainer=DASOTrainer(model=model,args=args,train_dataset=dataset,data_collator=lambda rows:rows,
-        processing_class=tokenizer,engine=engine,reference=ref,control=c,recipe=protocol,callbacks=[Timing(out),JournalRecovery(out,args.process_index)])
+        processing_class=tokenizer,engine=engine,reference=ref,control=c,recipe=protocol,
+        g2rpo_state=g2rpo_state,callbacks=cbs)
     checkpoints=sorted(out.glob('checkpoint-*'),key=lambda p:int(p.name.split('-')[-1]))
     resumed=str(checkpoints[-1]) if checkpoints else None
     start=time.time();trainer.train(resume_from_checkpoint=resumed)
     trainer.save_model(str(out/'final'));tokenizer.save_pretrained(str(out/'final')) if trainer.is_world_process_zero() else None
+    if torch.distributed.is_initialized():torch.distributed.barrier()
     if trainer.is_world_process_zero():
+        if storage_mode=='compact' and not a.engineering:
+            prune_checkpoints(out,retain_steps=retain_steps,keep_latest_state=False)
+        retained={};intermediate={}
+        for p in out.rglob('*'):
+            if not p.is_file() or p.name in ('complete.json','pruned-checkpoints.json') or p.suffix in ('.jsonl',):continue
+            rel=str(p.relative_to(out))
+            (intermediate if rel.startswith('checkpoint-') else retained)[rel]=sha(p)
         write(out/'complete.json',{'config_sha256':sha(a.config),'steps':trainer.state.global_step,
-            'engineering':a.engineering,'invocation_wall_seconds':time.time()-start,
-            'checkpoint_files':{str(p.relative_to(out)):sha(p) for p in out.rglob('*') if p.is_file() and p.name!='complete.json' and p.suffix not in ('.jsonl',)}})
+            'engineering':a.engineering,'storage_mode':storage_mode,'retain_steps':retain_steps,
+            'invocation_wall_seconds':time.time()-start,
+            'checkpoint_files':retained,'intermediate_files':intermediate})
 
 if __name__=='__main__':
     ap=argparse.ArgumentParser();ap.add_argument('--config',required=True);ap.add_argument('--engineering',action='store_true');run(ap.parse_args())

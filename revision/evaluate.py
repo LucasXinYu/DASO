@@ -3,9 +3,25 @@ import argparse,json
 from pathlib import Path
 import torch
 from transformers import AutoModelForCausalLM,AutoTokenizer,set_seed
-from .core import read,write,sha,metrics,sid
+from .core import read,write,sha,metrics,level_metrics,stratified_summary,sid
 from .data_io import files,catalog,rows,prompt
 from .modeling import SIDEngine
+
+
+def _train_popularity(path):
+    counts={}
+    for r in rows(path):
+        counts[r['target']]=counts.get(r['target'],0)+1
+    return counts
+
+
+def _root_fanout(cat):
+    counts={}
+    for path in cat:
+        counts[path[0]]=counts.get(path[0],0)+1
+    vals=sorted(counts.values())
+    med=vals[len(vals)//2] if vals else 0
+    return counts,med
 
 
 def run(a):
@@ -46,7 +62,29 @@ def run(a):
     if not 0<=score['ndcg5']<=score['hr5']<=score['hr10']<=1:raise ValueError('Metric invariant failed')
     unambiguous=[x for x in done.values() if x['unambiguous_target']]
     subset={k:sum(x[k] for x in unambiguous)/len(unambiguous) if unambiguous else None for k in ('hr5','ndcg5','hr10')}
-    write(out.with_suffix('.score.json'),{'n':len(data),**score,'metric_semantics':'SID hit, not strict item hit on colliding SIDs','unambiguous_target_subset':{'n':len(unambiguous),**subset},'identity':identity,'predictions_sha256':sha(out),'engineering':a.engineering})
+    # Zero-cost per-level prefix recall and dataset-stratified breakdowns from the same 50-beam predictions.
+    pop=_train_popularity(fs['train']); fanout,med_fan=_root_fanout(cat)
+    depth_m=len(data[0]['target']); ks=(5,10,20)
+    lvl_totals={f'lv{l}_recall@{k}':0.0 for k in ks for l in range(depth_m)}
+    strat_rows=[]
+    for r in data:
+        rec=done[r['id']]; preds=[sid(p) for p in rec['predictions']]
+        lm=level_metrics(preds,r['target'],ks=ks)
+        for key,val in lm.items(): lvl_totals[key]+=val
+        strat_rows.append({**{k:rec[k] for k in ('hr5','ndcg5','hr10','unambiguous_target')},
+            'history_len':len(r['history']),'target_train_count':pop.get(r['target'],0),
+            'root_branch_bucket':'le_median' if fanout.get(r['target'][0],0)<=med_fan else 'gt_median'})
+    level_recall={k:v/len(data) for k,v in lvl_totals.items()}
+    for k in ks:
+        vals=[level_recall[f'lv{l}_recall@{k}'] for l in range(depth_m)]
+        if any(vals[i]+1e-12<vals[i+1] for i in range(len(vals)-1)):
+            raise ValueError('Level recall monotonicity failed')
+    write(out.with_suffix('.score.json'),{'n':len(data),**score,'level_recall':level_recall,
+        'level_recall_semantics':'Exact target prefix match through level l among top-k full SID predictions',
+        'stratified':stratified_summary(strat_rows),
+        'metric_semantics':'SID hit, not strict item hit on colliding SIDs',
+        'unambiguous_target_subset':{'n':len(unambiguous),**subset},
+        'identity':identity,'predictions_sha256':sha(out),'engineering':a.engineering})
 
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--repo',default='.');p.add_argument('--category',required=True)

@@ -49,15 +49,52 @@ def largest_remainder(weights, count):
     return out
 
 
-def allocation(raw, target, control, rng):
+def prefix_rft_scale(step, total_steps):
+    if total_steps <= 1: return 1.0
+    progress = min(1.0, max(0.0, step / (total_steps - 1)))
+    return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+
+def update_g2rpo_ell(ell, current_reward, history, max_depth, window=2, eps=1e-3):
+    """Adaptive guidance length update adapted from G2RPO-A (ACL 2026, arXiv:2508.13023).
+
+    Decreases guidance length when step reward improves over the recent T-step moving average,
+    and increases it when reward drops; clamped to [0, max_depth] with per-step ratio in [0.5, 2.0].
+    """
+    recent = list(history[-window:]) if window > 0 else []
+    if not recent: return float(min(max_depth, max(0.0, ell)))
+    avg = sum(recent) / len(recent)
+    if current_reward <= eps and avg <= eps: return float(max_depth)
+    ratio = max(0.5, min(2.0, (avg + eps) / (current_reward + eps)))
+    return float(min(max_depth, max(0.0, ell * ratio)))
+
+
+def allocation(raw, target, control, rng, state=None):
     m, g = len(target), len(raw)
     ds = [depth(x, target) for x in raw]
-    if not control['guidance'] or m in ds: return []
+    if not control['guidance']: return []
+    alloc = control['allocation']
+    if alloc == 'prefix_rft':
+        st = state or {}
+        scale = prefix_rft_scale(st.get('step', 0), st.get('max_steps', 600))
+        budget = g // 2
+        levels = [min(m - 1, int(math.floor(rng.random() * scale * m))) for _ in range(budget)]
+        return [j for j in levels if j > 0]
+    if alloc == 'g2rpo_a':
+        st = state or {}
+        ell = st.get('g2rpo_ell', float(m - 1))
+        j = max(0, min(m - 1, int(round(ell))))
+        if j <= 0: return []
+        budget = max(1, min(g - 1, int(round(control['guidance_ratio'] * g))))
+        return [j] * budget
+    if alloc == 'bread_eas':
+        return []  # Handled via subtree Episode Anchor Search in SIDEngine.group.
+    if m in ds: return []
     budget = min(9, (9 * (g*m - sum(ds)) + g*m - 1) // (g*m))
-    if control['allocation'] == 'fixed_budget': budget = control['fixed_budget']
+    if alloc == 'fixed_budget': budget = control['fixed_budget']
     drops = [sum(d == j for d in ds) / g for j in range(m)]
-    if control['allocation'] == 'uniform': levels = [rng.randrange(1, m+1) for _ in range(budget)]
-    elif control['allocation'] == 'first': levels = [1] * budget
+    if alloc == 'uniform': levels = [rng.randrange(1, m+1) for _ in range(budget)]
+    elif alloc == 'first': levels = [1] * budget
     else: levels = [j+1 for j, n in enumerate(largest_remainder(drops, budget)) for _ in range(n)]
     if control['terminal'] == 'drop': levels = [j for j in levels if j < m]
     if control['terminal'] == 'reallocate':
@@ -76,8 +113,13 @@ def rewards(group, target, prefix):
             + (depth(x, target)/m if prefix else 0) for i,(x,hit) in enumerate(zip(group,hits))]
 
 
-def advantages(rs, levels, m, active_only=False):
-    selected = [r for r,j in zip(rs,levels) if not active_only or j < m]
+def advantages(rs, levels, m, active_only=False, stats_mode='full'):
+    if stats_mode == 'raw':
+        selected = [r for r, j in zip(rs, levels) if j == 0]
+    elif active_only or stats_mode == 'active':
+        selected = [r for r, j in zip(rs, levels) if j < m]
+    else:
+        selected = list(rs)
     if not selected: raise ValueError('No active candidates')
     mean = sum(selected)/len(selected)
     # Prospective convention: population std, epsilon 1e-4; shared across all controls.
@@ -92,21 +134,108 @@ def metrics(predictions, target):
             'hr10': float(rank <= 10)}
 
 
+def level_metrics(predictions, target, ks=(5, 10, 20)):
+    """Exact prefix match recall through each SID level l=0..M-1 among top-k full predictions."""
+    if len(predictions) != len(set(predictions)): raise ValueError('Duplicate evaluation items')
+    m = len(target)
+    out = {}
+    for k in ks:
+        top = predictions[:k]
+        for l in range(m):
+            prefix = target[:l+1]
+            out[f'lv{l}_recall@{k}'] = float(any(p[:l+1] == prefix for p in top))
+    return out
+
+
+def _bucket_stats(records):
+    if not records: return {'n': 0, 'hr5': None, 'ndcg5': None, 'hr10': None}
+    n = len(records)
+    return {'n': n, **{k: sum(r[k] for r in records) / n for k in ('hr5', 'ndcg5', 'hr10')}}
+
+
+def stratified_summary(records):
+    """Break down evaluation scores by history length, train popularity, collision, and root fanout."""
+    groups = {
+        'history_length': {},
+        'train_popularity': {},
+        'sid_collision': {},
+        'root_branching': {},
+    }
+    for r in records:
+        h = r['history_len']
+        hk = 'short_le5' if h <= 5 else ('medium_6_10' if h <= 10 else 'long_gt10')
+        groups['history_length'].setdefault(hk, []).append(r)
+        pop = r['target_train_count']
+        pk = 'unseen_0' if pop == 0 else ('tail_1_5' if pop <= 5 else 'head_gt5')
+        groups['train_popularity'].setdefault(pk, []).append(r)
+        ck = 'unambiguous' if r['unambiguous_target'] else 'colliding'
+        groups['sid_collision'].setdefault(ck, []).append(r)
+        bk = r['root_branch_bucket']
+        groups['root_branching'].setdefault(bk, []).append(r)
+    return {dim: {k: _bucket_stats(v) for k, v in sorted(buckets.items())} for dim, buckets in groups.items()}
+
+
 def controls():
     out = {}
     for g in (False,True):
         for p in (False,True):
             for a in (False,True):
                 name = f'g{int(g)}p{int(p)}a{int(a)}'
-                out[name] = dict(guidance=g,prefix=p,anchor=0.1 if a else 0.,allocation='adaptive',terminal='keep',active_only=False,objective='grpo')
+                out[name] = dict(guidance=g,prefix=p,anchor=0.1 if a else 0.,allocation='adaptive',
+                                 terminal='keep',active_only=False,stats_mode='full',group_size=16,
+                                 objective='grpo')
     for name, changes in {
-        'uniform_depth': {'allocation':'uniform'}, 'first_depth':{'allocation':'first'},
-        'fixed_budget':{'allocation':'fixed_budget','fixed_budget':None},
-        'drop_terminal':{'terminal':'drop'}, 'reallocate_terminal':{'terminal':'reallocate'},
-        'active_only':{'active_only':True},
-        'opsd_sid':{'guidance':False,'prefix':False,'anchor':0.,'objective':'opsd'},
+        'uniform_depth': {'allocation':'uniform'},
+        'first_depth': {'allocation':'first'},
+        'fixed_budget': {'allocation':'fixed_budget','fixed_budget':None},
+        'drop_terminal': {'terminal':'drop'},
+        'reallocate_terminal': {'terminal':'reallocate'},
+        'active_only': {'active_only':True,'stats_mode':'active'},
+        'raw_stats': {'stats_mode':'raw'},
+        'grpo_g25': {'guidance':False,'prefix':False,'anchor':0.,'group_size':25},
+        'sft_continue': {'guidance':False,'prefix':False,'anchor':1.0,'objective':'sft'},
+        'opsd_sid': {'guidance':False,'prefix':False,'anchor':0.,'objective':'opsd'},
+        # Declared SID adaptations of prior guided/off-policy RL papers (see UNCONFIRMED.md):
+        'luffy_sid': {'guidance':False,'prefix':False,'anchor':0.,'objective':'luffy','off_policy_gamma':0.1},
+        'prefix_rft_sid': {'guidance':True,'prefix':False,'anchor':0.,'allocation':'prefix_rft'},
+        'bread_sid': {'guidance':True,'prefix':False,'anchor':0.,'allocation':'bread_eas'},
+        'g2rpo_a_sid': {'guidance':True,'prefix':False,'anchor':0.,'allocation':'g2rpo_a',
+                        'guidance_ratio':0.5,'history_window':2},
     }.items(): out[name] = {**out['g1p1a1'], **changes}
     return out
+
+
+OPTIMIZER_STATE_NAMES = ('optimizer.pt', 'optimizer.bin', 'scheduler.pt', 'scaler.pt', 'rng_state.pth')
+
+
+def strip_optimizer_state(ckpt_dir):
+    ckpt_dir = Path(ckpt_dir)
+    removed = []
+    for p in list(ckpt_dir.iterdir()):
+        if p.is_file() and (
+            p.name in OPTIMIZER_STATE_NAMES
+            or (p.name.startswith('rng_state_') and p.name.endswith('.pth'))
+            or (p.name.startswith('optimizer') and p.suffix in ('.pt', '.bin'))
+        ):
+            p.unlink(); removed.append(p.name)
+    return removed
+
+
+def prune_checkpoints(run_dir, retain_steps=(), keep_latest_state=True):
+    """Bound disk usage while keeping full optimizer/RNG state on the newest checkpoint."""
+    import shutil
+    run_dir = Path(run_dir)
+    retain = set(retain_steps)
+    ckpts = sorted(
+        [p for p in run_dir.glob('checkpoint-*') if p.is_dir() and p.name.split('-')[-1].isdigit()],
+        key=lambda p: int(p.name.split('-')[-1]),
+    )
+    latest = ckpts[-1] if (ckpts and keep_latest_state) else None
+    for p in ckpts:
+        if p == latest: continue
+        step = int(p.name.split('-')[-1])
+        if step in retain: strip_optimizer_state(p)
+        else: shutil.rmtree(p)
 
 
 def audit_control(name, c):
