@@ -51,5 +51,26 @@ class TorchTests(unittest.TestCase):
         loss.backward()
         self.assertLess(float(lp.grad[0,0]),0.0)  # Increases log-prob on positive-advantage off-policy token.
         self.assertGreater(abs(float(lp.grad[0,0])),abs(float(lp.grad[0,1])))  # Stronger on low-prob token.
+    def test_sample_unique_peaked_policy(self):
+        from revision.core import controls
+        import itertools
+        torch.set_num_threads(1);torch.manual_seed(7)
+        tok=Tokenizer();cat=list(itertools.product(*[[f'<{level}_{i}>' for i in range(4)] for level in 'abc']))
+        e=SIDEngine(tok,cat)
+        model=Qwen2ForCausalLM(Qwen2Config(vocab_size=20,hidden_size=16,intermediate_size=32,num_hidden_layers=1,num_attention_heads=2,num_key_value_heads=2,max_position_embeddings=64,eos_token_id=0,pad_token_id=0))
+        # Collapse logits strongly onto a single SID at every step so naive rejection sampling fails.
+        peak_ids=set(e.ids[cat[-1]])
+        def peak(mod,inp,out):
+            out=out.clone()
+            for tid in peak_ids: out[...,tid]+=50.0
+            return out
+        hook=model.lm_head.register_forward_hook(peak)
+        try:
+            for v in ('g0p0a0','g1p1a1','bread_sid','grpo_g25'):
+                raw,grp,frc,rs,adv,pln=e.group(model,'prompt',cat[0],controls()[v],random.Random(7))
+                g=controls()[v]['group_size']
+                self.assertEqual(len(set(raw)),g);self.assertEqual(len(set(grp)),g)
+        finally: hook.remove()
+        self.assertGreater(e.cost['masked_unique_draws'],0)
 
 if __name__=='__main__':unittest.main()
