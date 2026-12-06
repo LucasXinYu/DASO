@@ -123,9 +123,9 @@ def train(
     else:
         os.environ["WANDB_MODE"] = "disabled"
         os.environ["WANDB_DISABLED"] = "true"
-    category_dict = {"Industrial_and_Scientific": "industrial and scientific items", "Office_Products": "office products", "Toys_and_Games": "toys and games", "Sports": "sports and outdoors", "Books": "books"}
+    category_dict = {"Industrial_and_Scientific": "industrial and scientific items", "Office_Products": "office products", "Toys_and_Games": "toys and games", "Sports": "sports and outdoors", "Sports_and_Outdoors": "sports and outdoors", "Books": "books", "Beauty": "beauty products", "All_Beauty": "beauty products"}
     print(category)
-    category = category_dict[category]
+    category = category_dict.get(category, category.replace("_", " ").lower())
     assert (
         base_model
     ), "Please specify a --base_model, e.g. --base_model='decapoda-research/llama-7b-hf'"

@@ -33,7 +33,8 @@ def run():
     torch.set_num_threads(1)
     with tempfile.TemporaryDirectory(prefix='daso-smoke-') as d:
         root=Path(d);cp=fixture(root);proto=read(Path(__file__).parent/'protocol.json');proto['prospective']['prompt_batch']=2
-        for name in ('g0p0a0','g1p1a1','drop_terminal','active_only','opsd_sid'):
+        smoke_variants=('g0p0a0','g1p1a1','drop_terminal','active_only','raw_stats','opsd_sid','luffy_sid','prefix_rft_sid','bread_sid','g2rpo_a_sid','grpo_g25','sft_continue')
+        for name in smoke_variants:
             cfg={'repo':str(root),'category':'Office_Products','variant':name,'seed':11,'sft':str(cp),
                  'output':str(root/name),'steps':2,'protocol':proto,'control':controls()[name],'engineering':True}
             path=root/(name+'.json');write(path,cfg)
@@ -41,7 +42,9 @@ def run():
             subprocess.run([sys.executable,'-m','revision.evaluate','--repo',str(root),'--category','Office_Products',
                 '--checkpoint',str(root/name/'final'),'--output',str(root/(name+'-pred.jsonl')),'--engineering','--limit','2'],check=True)
             assert read(root/name/'complete.json')['steps']==2
-        print('PASS five real tiny-Qwen objectives, checkpoints, and 50-beam metric export')
+            score=read(root/(name+'-pred.score.json'))
+            assert 'lv0_recall@5' in score['level_recall'] and 'stratified' in score
+        print(f'PASS {len(smoke_variants)} real tiny-Qwen objectives, checkpoints, and 50-beam metric/level/stratified export')
         # Resume from saved optimizer/RNG at step1 with the SAME total-step scheduler.
         import shutil
         cfg=read(root/'g1p1a1.json');cfg['output']=str(root/'resumed');path=root/'resumed.json';write(path,cfg)

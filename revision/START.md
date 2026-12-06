@@ -10,9 +10,28 @@ Linux, Python3.11, bf16 NVIDIA GPU allocation, model-download network, persisten
 bash revision/bootstrap.sh
 .venv/bin/python -m revision.workflow audit
 .venv/bin/python -m revision.smoke
-.venv/bin/python -m revision.workflow plan --work-dir /PERSISTENT/daso-plan
+.venv/bin/python -m revision.workflow plan --suite acl_phase1 --work-dir /PERSISTENT/daso-plan
+.venv/bin/python -m revision.workflow plan --suite acl_core --work-dir /PERSISTENT/daso-plan-core
+
+# Recommended 2-node parallel run (same GPU type/count on both nodes; compact storage is default):
+# Node 1 (Office_Products):
+.venv/bin/python -m revision.workflow acceptance --work-dir /PERSISTENT/daso-office-acc --gpus 8 --categories Office_Products --sizes 1.5B,3B
+.venv/bin/python -m revision.workflow run --suite acl_phase1 --categories Office_Products --work-dir /PERSISTENT/daso-office --gpus 8 --acceptance /PERSISTENT/daso-office-acc
+# Once Phase 1 looks good, upgrade in-place (reuses all SFTs, pilots, and Phase 1 runs):
+.venv/bin/python -m revision.workflow run --suite acl_core --categories Office_Products --work-dir /PERSISTENT/daso-office --gpus 8 --acceptance /PERSISTENT/daso-office-acc
+
+# Node 2 (Industrial_and_Scientific):
+.venv/bin/python -m revision.workflow acceptance --work-dir /PERSISTENT/daso-ind-acc --gpus 8 --categories Industrial_and_Scientific --sizes 1.5B,3B
+.venv/bin/python -m revision.workflow run --suite acl_phase1 --categories Industrial_and_Scientific --work-dir /PERSISTENT/daso-ind --gpus 8 --acceptance /PERSISTENT/daso-ind-acc
+.venv/bin/python -m revision.workflow run --suite acl_core --categories Industrial_and_Scientific --work-dir /PERSISTENT/daso-ind --gpus 8 --acceptance /PERSISTENT/daso-ind-acc
+
+# Single-node full run (or --suite legacy153 for the original 153-run queue):
 .venv/bin/python -m revision.workflow acceptance --work-dir /PERSISTENT/daso-acceptance --gpus 8
-.venv/bin/python -m revision.workflow run --work-dir /PERSISTENT/daso-scientific --gpus 8 --acceptance /PERSISTENT/daso-acceptance
+.venv/bin/python -m revision.workflow run --suite acl_core --work-dir /PERSISTENT/daso-scientific --gpus 8 --acceptance /PERSISTENT/daso-acceptance
+
+# E8 extension after building larger catalog (e.g. Beauty) or 4-level SID files under data/Amazon/:
+.venv/bin/python -m revision.workflow acceptance --suite e8 --categories Beauty --sizes 1.5B,3B,7B --work-dir /PERSISTENT/daso-e8-acc --gpus 8
+.venv/bin/python -m revision.workflow run --suite e8 --categories Beauty --sizes 1.5B,3B,7B --work-dir /PERSISTENT/daso-e8 --gpus 8 --acceptance /PERSISTENT/daso-e8-acc
 ```
 
 Replace /PERSISTENT with an existing persistent filesystem. Run from repository root in a GPU allocation; one controller launches DDP workers. For Slurm, request a single node and the chosen GPU count, activate the environment, then run the same command. Do not launch one controller per GPU. Runtime cannot be estimated honestly before measured acceptance/pilot throughput and disk usage.
