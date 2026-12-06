@@ -124,6 +124,11 @@ def advantages(rs, levels, m, active_only=False, stats_mode='full'):
     mean = sum(selected)/len(selected)
     # Prospective convention: population std, epsilon 1e-4; shared across all controls.
     std = math.sqrt(sum((r-mean)**2 for r in selected)/len(selected))
+    if stats_mode == 'raw':
+        # Guard active guided slots against zero or rank-penalty-only variance across tied raw misses.
+        full_mean = sum(rs)/len(rs)
+        full_std = math.sqrt(sum((r-full_mean)**2 for r in rs)/len(rs))
+        std = max(std, full_std)
     return [(r-mean)/(std+1e-4) for r in rs]
 
 

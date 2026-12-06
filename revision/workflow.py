@@ -155,12 +155,12 @@ def train(work,cfg,gpus,engineering=False,seal_now=False):
 def finalize_run(out,storage_mode='compact',engineering=False):
     out=Path(out)
     if (out/'retained-files.json').exists():verify(out);return
-    if storage_mode=='compact' and not engineering:
+    if storage_mode=='compact':
         evidence=read(out/'complete.json')
         ckpts=sorted(p for p in out.glob('checkpoint-*') if p.is_dir())
         if ckpts or evidence.get('intermediate_files'):
             write(out/'pruned-checkpoints.json',{'reason':'compact storage post-eval cleanup',
-                'pruned_files':evidence.get('intermediate_files',{})})
+                'engineering':engineering,'pruned_files':evidence.get('intermediate_files',{})})
             for p in ckpts: shutil.rmtree(p)
     seal(out)
 

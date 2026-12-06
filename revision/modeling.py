@@ -26,7 +26,7 @@ class SIDEngine:
             self.subtree_counts[tids]=1
         self.next={k:sorted(v) for k,v in self.next.items()}
         self.reverse={v:k for k,v in self.ids.items()};self.m=len(next(iter(self.ids.values())))
-        self.cost={'raw_tokens':0,'guided_tokens':0,'raw_attempts':0,'guided_attempts':0,'duplicate_retries':0,'guided_fallbacks':0}
+        self.cost={'raw_tokens':0,'guided_tokens':0,'raw_attempts':0,'guided_attempts':0,'duplicate_retries':0,'masked_unique_draws':0,'guided_fallbacks':0}
         self.last_off_policy=[]
 
     def encode(self,prompt):
@@ -53,6 +53,55 @@ class SIDEngine:
     def ids_prefix(self,prefix):
         return [self.tokenizer.encode(t,add_special_tokens=False)[0] for t in prefix]
 
+    @torch.no_grad()
+    def sample_unique(self,model,prompt,prefix=(),kind='raw',count=1,exclude=()):
+        """Exact stochastic sampling without replacement via fast batch draw + trie-masked completion."""
+        pre=tuple(self.ids_prefix(prefix)); pre_len=len(pre); remaining=self.m-pre_len
+        used=set(); used_counts={}
+        def mark(path):
+            used.add(path); tids=self.ids[path]
+            for i in range(pre_len,self.m+1):
+                k=tids[:i]; used_counts[k]=used_counts.get(k,0)+1
+        for x in exclude:
+            tids=self.ids.get(x)
+            if tids is not None and tids[:pre_len]==pre and x not in used: mark(x)
+        total_under=self.subtree_counts.get(pre,0)
+        avail=total_under-used_counts.get(pre,0)
+        want=min(count,avail)
+        if want<=0: return []
+        if remaining==0:
+            self.cost[kind+'_attempts']+=1
+            return [tuple(prefix)]
+        out=[]
+        if not used and want>1:
+            for x in self.sample(model,prompt,prefix,kind=kind,count=want):
+                if x not in used:
+                    out.append(x); mark(x)
+                    if len(out)==want: return out
+        if len(out)<want:
+            p=self.encode(prompt); start=len(p)
+            ids=torch.tensor([p+list(pre)],device=next(model.parameters()).device)
+            attn=torch.ones_like(ids)
+            def allowed(batch,x):
+                cur=tuple(x[start:].tolist())
+                return [t for t in self.next[cur] if self.subtree_counts[cur+(t,)]>used_counts.get(cur+(t,),0)]
+            was_training=model.training; model.eval()
+            try:
+                while len(out)<want:
+                    self.cost[kind+'_attempts']+=1
+                    self.cost['masked_unique_draws']+=1
+                    if not used or want>1: self.cost['duplicate_retries']+=1
+                    gen=model.generate(input_ids=ids,attention_mask=attn,max_new_tokens=remaining,
+                        do_sample=True,temperature=self.temperature,top_k=0,top_p=1.,num_beams=1,
+                        prefix_allowed_tokens_fn=allowed,pad_token_id=self.tokenizer.pad_token_id,
+                        eos_token_id=None,forced_eos_token_id=None,use_cache=True)
+                    self.cost[kind+'_tokens']+=remaining
+                    cand=self.reverse[tuple(gen[0,start:].tolist())]
+                    if cand in used: raise RuntimeError('Trie-masked sampler returned duplicate SID')
+                    out.append(cand); mark(cand)
+            finally: model.train(was_training)
+        return out
+
     def _bread_group(self,model,prompt,raw,target):
         g,m=len(raw),self.m
         if target in raw or m<=1: return list(raw),[0]*g,[]
@@ -61,15 +110,8 @@ class SIDEngine:
             j=(lo+hi)//2
             pre_ids=tuple(self.ids_prefix(target[:j]))
             cap=min(g,self.subtree_counts.get(pre_ids,0))
-            branched=[]; seen=set()
-            if cap>0:
-                for x in self.sample(model,prompt,target[:j],kind='guided',count=cap):
-                    if x not in seen: branched.append(x); seen.add(x)
-                retries=0
-                while len(branched)<cap and retries<128:
-                    x=self.sample(model,prompt,target[:j],kind='guided')[0]; retries+=1
-                    if x not in seen: branched.append(x); seen.add(x)
-                self.cost['duplicate_retries']+=retries
+            branched=self.sample_unique(model,prompt,target[:j],kind='guided',count=cap) if cap>0 else []
+            seen=set(branched)
             fill=[x for x in raw if x not in seen][:g-len(branched)]
             cand=branched+fill; cforced=[j]*len(branched)+[0]*len(fill); cplan=[j]*len(branched)
             entry=(j,cand,cforced,cplan)
@@ -83,15 +125,8 @@ class SIDEngine:
 
     def group(self,model,prompt,target,control,rng,state=None):
         g=control.get('group_size',16)
-        raw=[]; seen=set()
-        for x in self.sample(model,prompt,count=g):
-            if x not in seen:raw.append(x);seen.add(x)
-        retries=0
-        while len(raw)<g and retries<128:
-            x=self.sample(model,prompt)[0];retries+=1
-            if x not in seen:raw.append(x);seen.add(x)
-        self.cost['duplicate_retries']+=retries
-        if len(raw)!=g:raise RuntimeError(f'Cannot draw {g} unique raw SIDs within retry limit; no silent beam fallback')
+        raw=self.sample_unique(model,prompt,kind='raw',count=g)
+        if len(raw)!=g:raise RuntimeError(f'Catalog contains fewer than {g} unique valid SIDs ({len(raw)})')
         self.last_off_policy=[False]*g
         stats_mode=control.get('stats_mode','active' if control['active_only'] else 'full')
         if control['objective']=='luffy':
@@ -109,14 +144,10 @@ class SIDEngine:
         weakest=sorted(range(g),key=lambda i:(depth(raw[i],target),i))[:len(levels)]
         group=list(raw); forced=[0]*g; accepted=[]
         for slot,j in zip(weakest,levels):
-            forbidden=set(group);forbidden.remove(group[slot]);candidate=None
-            # Full guidance has one possible completion; do not issue 128 identical attempts.
-            for attempt in range(1 if j==self.m else 128):
-                x=self.sample(model,prompt,target[:j],kind='guided')[0]
-                if x not in forbidden:candidate=x;break
-                self.cost['duplicate_retries']+=1
-            if candidate is None:self.cost['guided_fallbacks']+=1;continue
-            group[slot]=candidate;forced[slot]=j;accepted.append(j)
+            forbidden=set(group);forbidden.remove(group[slot])
+            drawn=self.sample_unique(model,prompt,target[:j],kind='guided',count=1,exclude=forbidden)
+            if not drawn:self.cost['guided_fallbacks']+=1;continue
+            group[slot]=drawn[0];forced[slot]=j;accepted.append(j)
         rs=rewards(group,target,control['prefix']); adv=advantages(rs,forced,self.m,control['active_only'],stats_mode)
         return raw,group,forced,rs,adv,levels
 
