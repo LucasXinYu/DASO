@@ -2,9 +2,13 @@
 
 **补充实验入口是下面这套 revision 流程。原来的 `rl.py --daso` 只是 Sibling-GRPO 别名，不等于论文里的 DASO；不要用旧 launcher 跑新消融。**
 
-本次交接已实现公共数据上的 **153 次训练 +4 个独立训练 pilot**，并复用4个共享 SFT checkpoint；包含八组组件组合、三种分配策略对照、末层 guidance/归一化对照、OPSD-SID、采样诊断、计算预算对比及三训练种子统计。详细任务、设置、待检验 claim 和代码边界见 [实验清单](revision/EXPERIMENTS.md)。
+本次交接已更新为面向 ACL 重投的**分阶段公共实验流程**（默认 `--storage-mode compact` 自动清理中间优化器状态与评完的中间 checkpoint，避免 TB 级磁盘溢出，并支持按数据集拆到 **2 个 GPU 节点**并行）：
 
-**这不是全部 reviewer 要求都已实现。** LUFFY/BREAD/Prefix-RFT/full V-STAR 的完整 SID 适配、内部数据实验和 E8 扩展仍缺；不能把简化控制组冒充这些方法。公开代码与论文的差异、未知历史设置及 SID 碰撞详见 [UNCONFIRMED.md](revision/UNCONFIRMED.md)。
+- **`acl_phase1`（26 次训练，2 节点各 13 次）：** `Office_Products` / `Industrial_and_Scientific` × `Qwen2.5-1.5B` × seed `11`，涵盖核心隔离消融、**5 个前人基线 SID 适配版（`OPSD-SID`、`LUFFY-SID`、`Prefix-RFT-SID`、`BREAD-SID`、`G²RPO-A-SID` [ACL 2026]）**及 3 个防混杂对照（`grpo_g25`、`raw_stats`、`sft_continue`）。完成后在同一 `--work-dir` 升级到 `acl_core` 会**自动复用全部结果**。
+- **`acl_core`（162 次训练，默认；Node 1 `Office` 90 次 / Node 2 `Industrial` 72 次）：** 4 设定 × 3 配对 seed 主表（8 方法）+ 精简 E2/E3/E4 消融 + E5/E6/E7，并自动导出 `lv0..lv{M-1}` 分层 prefix recall 与历史长度/热门度/碰撞/分支因子分层指标。
+- **`e8` / `legacy153`：** `--suite e8 --categories ... --sizes ...` 已支持任意更大目录（如 `Beauty`）、4-level SID 与 `7B` 模型；`--suite legacy153` 保留原 153 次队列。详细清单见 [实验清单](revision/EXPERIMENTS.md)。
+
+**边界说明：** 上述 5 个外部基线均为显式声明的 **SID 适配版**（非原推理 CoT 官方复现）；完整 `V-STAR`（value 模型 + 搜索）、内部工业数据复现以及外部 `E8` 原始数据/4-level RQ-VAE 构建仍需单独准备，详见 [UNCONFIRMED.md](revision/UNCONFIRMED.md)。
 
 ## 给同事 agent 的完整入口
 
@@ -15,11 +19,16 @@ git rev-parse HEAD
 bash revision/bootstrap.sh
 .venv/bin/python -m revision.workflow audit
 .venv/bin/python -m revision.smoke
-.venv/bin/python -m revision.workflow plan --work-dir /PERSISTENT/daso-plan
-# 在分配好的单节点GPU环境验收；8换成实际支持的GPU数
-.venv/bin/python -m revision.workflow acceptance --work-dir /PERSISTENT/daso-acceptance --gpus 8
-# 通过验收后跑全部已实现的公共任务，自动复用acceptance中的SFT
-.venv/bin/python -m revision.workflow run --work-dir /PERSISTENT/daso-scientific --gpus 8 --acceptance /PERSISTENT/daso-acceptance
+.venv/bin/python -m revision.workflow plan --suite acl_phase1 --work-dir /PERSISTENT/daso-plan
+# 推荐两节点按数据集并行（8 换成实际支持的 GPU 数；也可单节点不传 --categories）
+# Node 1 (Office_Products):
+.venv/bin/python -m revision.workflow acceptance --work-dir /PERSISTENT/daso-office-acc --gpus 8 --categories Office_Products --sizes 1.5B,3B
+.venv/bin/python -m revision.workflow run --suite acl_phase1 --categories Office_Products --work-dir /PERSISTENT/daso-office --gpus 8 --acceptance /PERSISTENT/daso-office-acc
+.venv/bin/python -m revision.workflow run --suite acl_core --categories Office_Products --work-dir /PERSISTENT/daso-office --gpus 8 --acceptance /PERSISTENT/daso-office-acc
+# Node 2 (Industrial_and_Scientific):
+.venv/bin/python -m revision.workflow acceptance --work-dir /PERSISTENT/daso-ind-acc --gpus 8 --categories Industrial_and_Scientific --sizes 1.5B,3B
+.venv/bin/python -m revision.workflow run --suite acl_phase1 --categories Industrial_and_Scientific --work-dir /PERSISTENT/daso-ind --gpus 8 --acceptance /PERSISTENT/daso-ind-acc
+.venv/bin/python -m revision.workflow run --suite acl_core --categories Industrial_and_Scientific --work-dir /PERSISTENT/daso-ind --gpus 8 --acceptance /PERSISTENT/daso-ind-acc
 ```
 
 `/PERSISTENT` 必须换成真实持久化路径。需要Linux/Python3.11、bf16 GPU与模型下载网络。1/2/4/8卡按显存和分配选择；DDP每卡保留完整模型/优化器/参考模型，增加卡数不解决单卡显存不足。没有原SFT时，验收先构建4个共享SFT，包含完整训练成本。科学结果须在验收后才产生。
