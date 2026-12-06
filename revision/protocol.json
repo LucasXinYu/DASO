@@ -27,7 +27,7 @@
     "max_grad_norm": 0.3,
     "weight_decay": 0.0,
     "scheduler": "cosine",
-    "sampling": "constrained categorical; reject duplicate full SIDs; 128 retries then retain original raw slot",
+    "sampling": "constrained categorical without replacement; batched draw then trie-masked stochastic completion for remaining unique slots",
     "rank_order": "raw draw order, replace weakest slots in place; tie by original position",
     "sft_seed": 42,
     "sft_learning_rate": 0.0003,

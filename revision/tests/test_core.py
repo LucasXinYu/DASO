@@ -54,6 +54,12 @@ class CoreTests(unittest.TestCase):
         rs=[1.,0.,.5,10.];a=advantages(rs,[0,0,0,1],3,stats_mode='raw')
         # Guided slot (10.0) must not shift raw mean (0.5) or symmetry of slots 0 and 1.
         self.assertAlmostEqual(a[0],-a[1]);self.assertAlmostEqual(a[2],0.)
+        # Flat raw misses + guided hit must stay bounded instead of exploding by 1/1e-4.
+        flat=advantages([0.]*7+[2.0]+[0.]*8,[0]*7+[1]+[0]*8,3,stats_mode='raw')
+        self.assertTrue(all(abs(v)<10. for v in flat));self.assertEqual(flat[0],0.);self.assertGreater(flat[7],0.)
+        # Tiny rank-penalty variance across raw misses + guided hit must also stay bounded.
+        rank_only=advantages([-0.04,-0.03,-0.02,2.0],[0,0,0,1],3,stats_mode='raw')
+        self.assertTrue(all(abs(v)<10. for v in rank_only));self.assertGreater(rank_only[3],0.)
     def test_prefix_rft_and_g2rpo_a_allocators(self):
         self.assertAlmostEqual(prefix_rft_scale(0,600),1.0)
         self.assertAlmostEqual(prefix_rft_scale(599,600),0.0)
