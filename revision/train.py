@@ -10,7 +10,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments, TrainerCallback, set_seed
 from .core import read,write,sha,audit_control,prune_checkpoints,update_g2rpo_ell
 from .data_io import catalog,files,rows,prompt
-from .modeling import SIDEngine,surrogate,luffy_surrogate
+from .modeling import SIDEngine,surrogate,luffy_surrogate,logps_from_dist,exact_token_kl
 
 
 class RecordDataset(torch.utils.data.Dataset):
@@ -106,7 +106,7 @@ class DASOTrainer(Trainer):
         self.events.parent.mkdir(parents=True,exist_ok=True)
 
     def compute_loss(self,model,inputs,return_outputs=False,num_items_in_batch=None):
-        r=inputs[0];text=prompt(r);target=tuple(r['target']);c=self.experiment_control
+        r=inputs[0];c=self.experiment_control;text=prompt(r,prompt_mode=c.get('prompt_mode','upstream'));target=tuple(r['target'])
         bare=self.accelerator.unwrap_model(model)
         # No dropout drift between rollout, old/reference scores and differentiable scores.
         model.eval()
@@ -129,30 +129,50 @@ class DASOTrainer(Trainer):
             self.g2rpo_state['step_hits'].append(sum(x==target for x in raw)/len(raw))
         mask=torch.tensor([[float(j>=n) for j in range(self.engine.m)] for n in forced],device=device)
         if c['objective']=='opsd':
-            teacher_text=text+'Training target SID: '+''.join(target)+'\nPredict the next item SID:\n'
-            with torch.no_grad():teach=self.engine.distribution(bare,teacher_text,group)
+            if c.get('opsd_teacher','current')=='frozen_sft':
+                marker='\n\n### Response:\n'
+                hint=f'\nReference target next item SID: {"".join(target)}'
+                teacher_text=text.replace(marker,hint+marker,1) if marker in text else text+hint+'\n'
+                teacher_model=self.reference
+            else:
+                teacher_text=text+'Training target SID: '+''.join(target)+'\nPredict the next item SID:\n'
+                teacher_model=bare
+            with torch.no_grad():teach=self.engine.distribution(teacher_model,teacher_text,group)
             student=self.engine.distribution(model,text,group)
-            losses=[(t.exp()*(t-s)).sum() for tr,sr in zip(teach,student) for (t,_),(s,_) in zip(tr,sr)]
+            losses=[(t.exp()*(t-s)).sum().clamp_min(0.0) for tr,sr in zip(teach,student) for (t,_),(s,_) in zip(tr,sr)]
             loss=torch.stack(losses).mean();kl=loss.detach();clipped=loss.detach()*0
         elif c['objective']=='luffy':
-            with torch.no_grad():
-                old=self.engine.logps(bare,text,group)
-                ref=self.engine.logps(self.reference,text,group)
-            current=self.engine.logps(model,text,group)
+            if c.get('kl_mode','k3')=='exact':
+                with torch.no_grad():ref_dist=self.engine.distribution(self.reference,text,group)
+                cur_dist=self.engine.distribution(model,text,group)
+                current=logps_from_dist(cur_dist);old=current.detach();ref=logps_from_dist(ref_dist)
+                ekl=exact_token_kl(cur_dist,ref_dist)
+            else:
+                with torch.no_grad():
+                    old=self.engine.logps(bare,text,group)
+                    ref=self.engine.logps(self.reference,text,group)
+                current=self.engine.logps(model,text,group);ekl=None
             off_t=torch.tensor(off_policy,device=device,dtype=torch.bool)
             loss,kl,clipped=luffy_surrogate(current,old,ref,torch.tensor(advs,device=device),off_t,
                                             beta=self.recipe['beta'],clip=self.recipe['prospective']['clip'],
-                                            gamma=c['off_policy_gamma'])
+                                            gamma=c['off_policy_gamma'],exact_kl=ekl)
         else:
-            with torch.no_grad():
-                old=self.engine.logps(bare,text,group)
-                ref=self.engine.logps(self.reference,text,group)
-            current=self.engine.logps(model,text,group)
+            if c.get('kl_mode','k3')=='exact':
+                with torch.no_grad():ref_dist=self.engine.distribution(self.reference,text,group)
+                cur_dist=self.engine.distribution(model,text,group)
+                current=logps_from_dist(cur_dist);old=current.detach();ref=logps_from_dist(ref_dist)
+                ekl=exact_token_kl(cur_dist,ref_dist)
+            else:
+                with torch.no_grad():
+                    old=self.engine.logps(bare,text,group)
+                    ref=self.engine.logps(self.reference,text,group)
+                current=self.engine.logps(model,text,group);ekl=None
             loss,kl,clipped=surrogate(current,old,ref,torch.tensor(advs,device=device),mask,
-                                     beta=self.recipe['beta'],clip=self.recipe['prospective']['clip'])
+                                     beta=self.recipe['beta'],clip=self.recipe['prospective']['clip'],exact_kl=ekl)
         if c['anchor']:
             # Ground-truth complete SID, including tokens forced in guided trajectories.
-            anchor=-self.engine.logps(model,text,[target]).mean()
+            tgt_lp=self.engine.logps(model,text,[target])
+            anchor=-tgt_lp.sum() if c.get('anchor_reduction','mean')=='sum' else -tgt_lp.mean()
             loss=loss+c['anchor']*anchor
         event={'step':self.state.global_step,'row_id':r['id'],'user':r['user'],
                'planned_guidance':planned,'forced':forced,'off_policy':off_policy,'rewards':rs,'advantages':advs,
@@ -185,7 +205,8 @@ def run(a):
     tokenizer=AutoTokenizer.from_pretrained(cfg['sft'])
     tokenizer.pad_token=tokenizer.eos_token
     model=AutoModelForCausalLM.from_pretrained(cfg['sft'],torch_dtype=dtype,attn_implementation='sdpa')
-    ref=AutoModelForCausalLM.from_pretrained(cfg['sft'],torch_dtype=dtype,attn_implementation='sdpa') if c['objective'] in ('grpo','luffy') else None
+    need_ref=c['objective'] in ('grpo','luffy') or (c['objective']=='opsd' and c.get('opsd_teacher','current')=='frozen_sft')
+    ref=AutoModelForCausalLM.from_pretrained(cfg['sft'],torch_dtype=dtype,attn_implementation='sdpa') if need_ref else None
     fs=files(cfg['repo'],cfg['category']);engine=SIDEngine(tokenizer,catalog(fs['info']),protocol['prospective']['max_prompt_tokens'])
     dataset=RecordDataset(fs['train'])
     if a.engineering:dataset.records=sorted(dataset.records,key=lambda r:len(r["history"]),reverse=True)[:max(batch,2)]

@@ -33,7 +33,7 @@ def run():
     torch.set_num_threads(1)
     with tempfile.TemporaryDirectory(prefix='daso-smoke-') as d:
         root=Path(d);cp=fixture(root);proto=read(Path(__file__).parent/'protocol.json');proto['prospective']['prompt_batch']=2
-        smoke_variants=('g0p0a0','g1p1a1','drop_terminal','active_only','raw_stats','opsd_sid','luffy_sid','prefix_rft_sid','bread_sid','g2rpo_a_sid','grpo_g25','sft_continue')
+        smoke_variants=('g0p0a0','g1p1a1','drop_terminal','active_only','raw_stats','opsd_sid','luffy_sid','prefix_rft_sid','bread_sid','g2rpo_a_sid','grpo_g25','sft_continue','v2_g0p0a1','v2_g1p1a1','v2_g1p1a1_beam','v2_opsd_sid','v2_luffy_sid','v2_prefix_rft_sid')
         for name in smoke_variants:
             cfg={'repo':str(root),'category':'Office_Products','variant':name,'seed':11,'sft':str(cp),
                  'output':str(root/name),'steps':2,'protocol':proto,'control':controls()[name],'engineering':True}

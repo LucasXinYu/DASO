@@ -1,7 +1,7 @@
 """Constrained short-SID sampling and scoring shared by every control."""
 import random
 import torch
-from .core import allocation, depth, rewards, advantages
+from .core import allocation, depth, rewards, advantages, level_advantages
 
 
 class SIDEngine:
@@ -125,10 +125,21 @@ class SIDEngine:
 
     def group(self,model,prompt,target,control,rng,state=None):
         g=control.get('group_size',16)
-        raw=self.sample_unique(model,prompt,kind='raw',count=g)
+        if control.get('rollout_mode','stochastic')=='beam':
+            raw=self.beam(model,prompt,count=g)
+            self.cost['raw_attempts']+=len(raw); self.cost['raw_tokens']+=len(raw)*self.m
+            if len(raw)<g:
+                raw=raw+self.sample_unique(model,prompt,kind='raw',count=g-len(raw),exclude=raw)
+        else:
+            raw=self.sample_unique(model,prompt,kind='raw',count=g)
         if len(raw)!=g:raise RuntimeError(f'Catalog contains fewer than {g} unique valid SIDs ({len(raw)})')
         self.last_off_policy=[False]*g
         stats_mode=control.get('stats_mode','active' if control['active_only'] else 'full')
+        credit_mode=control.get('credit_mode','sequence')
+        def compute_adv(grp,frc,rs):
+            if credit_mode=='level_sibling':
+                return level_advantages(grp,target,frc,prefix=control['prefix'])
+            return advantages(rs,frc,self.m,control['active_only'],stats_mode)
         if control['objective']=='luffy':
             group=list(raw); forced=[0]*g; levels=[]
             if target not in group:
@@ -138,7 +149,7 @@ class SIDEngine:
             return raw,group,forced,rs,adv,levels
         if control['guidance'] and control['allocation']=='bread_eas':
             group,forced,levels=self._bread_group(model,prompt,raw,target)
-            rs=rewards(group,target,control['prefix']); adv=advantages(rs,forced,self.m,control['active_only'],stats_mode)
+            rs=rewards(group,target,control['prefix']); adv=compute_adv(group,forced,rs)
             return raw,group,forced,rs,adv,levels
         levels=allocation(raw,target,control,rng,state=state)
         weakest=sorted(range(g),key=lambda i:(depth(raw[i],target),i))[:len(levels)]
@@ -148,7 +159,7 @@ class SIDEngine:
             drawn=self.sample_unique(model,prompt,target[:j],kind='guided',count=1,exclude=forbidden)
             if not drawn:self.cost['guided_fallbacks']+=1;continue
             group[slot]=drawn[0];forced[slot]=j;accepted.append(j)
-        rs=rewards(group,target,control['prefix']); adv=advantages(rs,forced,self.m,control['active_only'],stats_mode)
+        rs=rewards(group,target,control['prefix']); adv=compute_adv(group,forced,rs)
         return raw,group,forced,rs,adv,levels
 
     def distribution(self,model,prompt,paths):
@@ -191,20 +202,41 @@ class SIDEngine:
         return out
 
 
-def surrogate(current, old, reference, advantage, mask, beta=.001, clip=.2):
-    ratio=(current-old).exp(); a=advantage[:,None]
-    kl=(reference-current).exp()-(reference-current)-1
+def logps_from_dist(dist):
+    return torch.stack([torch.stack([lp[i] for lp,i in row]) for row in dist])
+
+
+def exact_token_kl(cur_dist, ref_dist):
+    """Exact reverse KL D_KL(pi_cur || pi_ref) over valid next-token trie support (non-negative, zero-variance)."""
+    return torch.stack([
+        torch.stack([(clp.exp()*(clp-rlp.detach())).sum().clamp_min(0.0) for (clp,_),(rlp,_) in zip(cr,rr)])
+        for cr,rr in zip(cur_dist,ref_dist)
+    ])
+
+
+def _safe_k3_kl(reference, current, max_log_ratio=10.0):
+    diff=(reference-current).clamp(-max_log_ratio,max_log_ratio)
+    return diff.exp()-diff-1
+
+
+def surrogate(current, old, reference, advantage, mask, beta=.001, clip=.2, exact_kl=None):
+    ratio=(current-old).exp(); a=advantage if advantage.ndim==2 else advantage[:,None]
+    kl=exact_kl if exact_kl is not None else _safe_k3_kl(reference,current)
     token=-torch.minimum(ratio*a,ratio.clamp(1-clip,1+clip)*a)+beta*kl
-    denom=mask.sum(-1).clamp_min(1)
-    loss=((token*mask).sum(-1)/denom).mean()
+    if advantage.ndim==2:
+        # Uniform per-active-token weighting preserves exact zero-mean sibling balance across mixed depths.
+        loss=(token*mask).sum()/mask.sum().clamp_min(1)
+    else:
+        denom=mask.sum(-1).clamp_min(1)
+        loss=((token*mask).sum(-1)/denom).mean()
     return loss, ((kl*mask).sum()/mask.sum().clamp_min(1)), (((ratio-1).abs()>clip)*mask).sum()/mask.sum().clamp_min(1)
 
 
-def luffy_surrogate(current, old, reference, advantage, off_policy, beta=.001, clip=.2, gamma=.1):
+def luffy_surrogate(current, old, reference, advantage, off_policy, beta=.001, clip=.2, gamma=.1, exact_kl=None):
     """Mixed-policy GRPO with LUFFY policy shaping f(p)=p/(p+gamma) on off-policy traces (arXiv:2504.14945)."""
     on=(~off_policy).float()[:,None]; off=off_policy.float()[:,None]
     ratio=(current-old).exp(); a=advantage[:,None]
-    kl=(reference-current).exp()-(reference-current)-1
+    kl=exact_kl if exact_kl is not None else _safe_k3_kl(reference,current)
     on_tok=-torch.minimum(ratio*a,ratio.clamp(1-clip,1+clip)*a)+beta*kl
     p=current.exp(); shaped=p/(p+gamma)
     off_tok=-shaped*a

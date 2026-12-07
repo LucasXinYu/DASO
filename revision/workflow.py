@@ -13,10 +13,12 @@ from .data_io import files,audit
 ROOT=Path(__file__).resolve().parents[1]
 MAIN_VARIANTS=('g0p0a0','g0p1a1','g1p1a1','opsd_sid','luffy_sid','prefix_rft_sid','bread_sid','g2rpo_a_sid')
 PHASE1_VARIANTS=('g0p0a0','g0p1a0','g0p0a1','g0p1a1','g1p1a1','opsd_sid','luffy_sid','prefix_rft_sid','bread_sid','g2rpo_a_sid','grpo_g25','raw_stats','sft_continue')
+V2_CHECK_VARIANTS=('v2_g0p0a1','v2_g0p1a1','v2_g1p1a1','v2_g0p0a1_beam','v2_g1p1a1_beam','v2_opsd_sid','v2_luffy_sid','v2_prefix_rft_sid')
+V2_PHASE1_VARIANTS=('v2_g0p0a0','v2_g0p0a1','v2_g0p1a0','v2_g0p1a1','v2_g1p0a1','v2_g1p1a0','v2_g1p1a1','v2_g0p0a0_beam','v2_g0p0a1_beam','v2_g1p1a1_beam','v2_opsd_sid','v2_luffy_sid','v2_prefix_rft_sid','v2_bread_sid','v2_g2rpo_a_sid','v2_sft_continue')
 LEGACY153_VARIANTS=('g0p0a0','g0p0a1','g0p1a0','g0p1a1','g1p0a0','g1p0a1','g1p1a0','g1p1a1','uniform_depth','first_depth','fixed_budget','drop_terminal','reallocate_terminal','active_only','opsd_sid')
 BUDGET_VARIANTS=MAIN_VARIANTS
 DIAG_VARIANTS=('g0p0a0','g0p1a1','g1p1a1')
-ACCEPTANCE_VARIANTS=('g0p0a0','g1p1a1','active_only','raw_stats','opsd_sid','luffy_sid','prefix_rft_sid','bread_sid','g2rpo_a_sid','sft_continue')
+ACCEPTANCE_VARIANTS=('g0p0a0','g1p1a1','active_only','raw_stats','opsd_sid','luffy_sid','prefix_rft_sid','bread_sid','g2rpo_a_sid','sft_continue','v2_g1p1a1','v2_g1p1a1_beam','v2_opsd_sid','v2_luffy_sid')
 
 
 def environment(gpus):
@@ -60,13 +62,24 @@ def inventory(suite='acl_core',categories=None,sizes=None,variants=None,seeds=No
                     if variants and name not in variants: continue
                     for seed in sds: items.append({'category':cat,'size':size,'variant':name,'seed':seed})
         return items
+    if suite in ('acl_v2_check','acl_v2_phase1'):
+        cats=categories or ['Office_Products','Industrial_and_Scientific']
+        szs=sizes or ['1.5B']; sds=seeds or [11]
+        vlist=V2_CHECK_VARIANTS if suite=='acl_v2_check' else V2_PHASE1_VARIANTS
+        for cat in cats:
+            for size in szs:
+                for name in vlist:
+                    if variants and name not in variants: continue
+                    for seed in sds: items.append({'category':cat,'size':size,'variant':name,'seed':seed})
+        return items
     if suite=='acl_core':
         cats=categories or ['Office_Products','Industrial_and_Scientific']
         szs=sizes or ['1.5B','3B']; sds=seeds or [11,22,33]
+        v1_all=tuple(k for k in controls() if not k.startswith('v2_'))
         ind_15b=('g0p0a0','g0p1a0','g0p0a1','g0p1a1','g1p1a1','opsd_sid','luffy_sid','prefix_rft_sid','bread_sid','g2rpo_a_sid','uniform_depth','first_depth','fixed_budget','grpo_g25','raw_stats','sft_continue')
         for cat in cats:
             for size in szs:
-                if cat=='Office_Products' and size=='1.5B': names=list(controls())
+                if cat=='Office_Products' and size=='1.5B': names=list(v1_all)
                 elif size=='1.5B': names=list(ind_15b)
                 else: names=list(MAIN_VARIANTS)
                 for name in names:
@@ -326,7 +339,7 @@ def main(a):
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('command',choices=['inspect','audit','plan','acceptance','run','export'])
     p.add_argument('--work-dir',default='work/daso');p.add_argument('--gpus',type=int,default=1)
-    p.add_argument('--suite',choices=['acl_phase1','acl_core','legacy153','e8'],default='acl_core')
+    p.add_argument('--suite',choices=['acl_phase1','acl_v2_check','acl_v2_phase1','acl_core','legacy153','e8'],default='acl_core')
     p.add_argument('--categories',help='Comma-separated categories (e.g. Office_Products)')
     p.add_argument('--sizes',help='Comma-separated model sizes (e.g. 1.5B,3B or 7B)')
     p.add_argument('--variants',help='Comma-separated variant names')

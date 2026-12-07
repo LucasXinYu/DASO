@@ -36,15 +36,16 @@ def rows(path):
                    'target':sid(row['item_sid']),'item':str(row['item_id'])}
 
 
-def prompt(row, evaluation=False):
+def prompt(row, evaluation=False, prompt_mode='upstream'):
     history = ', '.join(''.join(x) for x in row['history'])
+    header = ('Below is an instruction that describes a task, paired with an input that provides further context. '
+              'Write a response that appropriately completes the request. \n\n### Instruction:\n'
+              'Can you predict the next possible item that the user may expect?\n\n')
     if evaluation:
-        instruction = ('Below is an instruction that describes a task, paired with an input that provides further context. '
-                       'Write a response that appropriately completes the request. \n\n### Instruction:\n'
-                       'Can you predict the next possible item that the user may expect?\n\n')
+        instruction = header
         text = f'Can you predict the next possible item the user may expect, given the following chronological interaction history: {history}'
     else:
-        instruction = ''
+        instruction = header if prompt_mode == 'unified' else ''
         text = f'The user has interacted with items {history} in chronological order. Can you predict the next possible item that the user may expect?'
     return instruction + f'### User Input: \n{text}\n\n### Response:\n'
 

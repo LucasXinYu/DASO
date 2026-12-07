@@ -132,6 +132,44 @@ def advantages(rs, levels, m, active_only=False, stats_mode='full'):
     return [(r-mean)/(std+1e-4) for r in rs]
 
 
+def level_advantages(group, target, forced, prefix=True, rank_weight=0.3):
+    """Per-level prefix-conditional zero-mean advantages of shape (G, M).
+
+    Guarantees at every depth l:
+      1) sum_{i: forced[i] <= l} A[i][l] == 0 (no single-sided negative bias from masked prefixes).
+      2) A[i][l] <= 0 whenever group[i][:l+1] != target[:l+1] (zero positive credit on wrong leaves/suffixes).
+      3) Forced tokens (l < forced[i]) receive 0.0.
+    """
+    g, m = len(group), len(target)
+    if not prefix and all(j == 0 for j in forced):
+        rs = rewards(group, target, False)
+        a = advantages(rs, forced, m, False, 'full')
+        return [[v] * m for v in a]
+    out = [[0.0] * m for _ in range(g)]
+    for l in range(m):
+        sibs = [i for i in range(g) if forced[i] <= l and group[i][:l] == target[:l]]
+        if len(sibs) < 2:
+            continue
+        hits = [group[i] == target for i in sibs]
+        matches = [group[i][l] == target[l] for i in sibs] if prefix else hits
+        any_pos = any(matches)
+        if not any_pos:
+            continue
+        den = sum(1.0 / math.log2(k + 2) for k in range(len(sibs)))
+        rs = []
+        for k in range(len(sibs)):
+            base = float(matches[k]) + (float(hits[k]) if (prefix and l < m - 1) else 0.0)
+            pen = -(rank_weight / (den * math.log2(k + 2))) if not matches[k] else 0.0
+            rs.append(base + pen)
+        mean = sum(rs) / len(rs)
+        std = math.sqrt(sum((r - mean) ** 2 for r in rs) / len(rs))
+        if std <= 1e-12:
+            continue
+        for i, r in zip(sibs, rs):
+            out[i][l] = (r - mean) / (std + 1e-4)
+    return out
+
+
 def metrics(predictions, target):
     if len(predictions) != len(set(predictions)): raise ValueError('Duplicate evaluation items')
     rank = predictions.index(target)+1 if target in predictions else math.inf
@@ -207,6 +245,35 @@ def controls():
         'g2rpo_a_sid': {'guidance':True,'prefix':False,'anchor':0.,'allocation':'g2rpo_a',
                         'guidance_ratio':0.5,'history_window':2},
     }.items(): out[name] = {**out['g1p1a1'], **changes}
+    # Declared v2 stabilized controls: exact valid-support reverse KL, per-level prefix-conditional
+    # credit assignment, SFT-aligned instruction prompt, paper sum-reduced SFT anchor, frozen-SFT OPSD teacher.
+    v2_base = dict(guidance=True,prefix=True,anchor=0.1,allocation='adaptive',
+                   terminal='reallocate',active_only=False,stats_mode='full',group_size=16,
+                   objective='grpo',kl_mode='exact',credit_mode='level_sibling',
+                   prompt_mode='unified',anchor_reduction='sum',rollout_mode='stochastic',
+                   opsd_teacher='current')
+    for name, changes in {
+        'v2_g0p0a0': {'guidance':False,'prefix':False,'anchor':0.,'credit_mode':'sequence'},
+        'v2_g0p0a1': {'guidance':False,'prefix':False,'anchor':0.1,'credit_mode':'sequence'},
+        'v2_g0p1a0': {'guidance':False,'prefix':True,'anchor':0.},
+        'v2_g0p1a1': {'guidance':False,'prefix':True,'anchor':0.1},
+        'v2_g1p0a1': {'guidance':True,'prefix':False,'anchor':0.1},
+        'v2_g1p1a0': {'guidance':True,'prefix':True,'anchor':0.},
+        'v2_g1p1a1': {},
+        'v2_g0p0a0_beam': {'guidance':False,'prefix':False,'anchor':0.,'credit_mode':'sequence','rollout_mode':'beam'},
+        'v2_g0p0a1_beam': {'guidance':False,'prefix':False,'anchor':0.1,'credit_mode':'sequence','rollout_mode':'beam'},
+        'v2_g1p1a1_beam': {'rollout_mode':'beam'},
+        'v2_opsd_sid': {'guidance':False,'prefix':False,'anchor':0.,'objective':'opsd',
+                        'credit_mode':'sequence','opsd_teacher':'frozen_sft'},
+        'v2_luffy_sid': {'guidance':False,'prefix':False,'anchor':0.,'objective':'luffy',
+                         'off_policy_gamma':0.1,'credit_mode':'sequence'},
+        'v2_prefix_rft_sid': {'guidance':True,'prefix':False,'anchor':0.,'allocation':'prefix_rft'},
+        'v2_bread_sid': {'guidance':True,'prefix':False,'anchor':0.,'allocation':'bread_eas'},
+        'v2_g2rpo_a_sid': {'guidance':True,'prefix':False,'anchor':0.,'allocation':'g2rpo_a',
+                           'guidance_ratio':0.5,'history_window':2},
+        'v2_sft_continue': {'guidance':False,'prefix':False,'anchor':1.0,'objective':'sft',
+                            'credit_mode':'sequence','anchor_reduction':'mean'},
+    }.items(): out[name] = {**v2_base, **changes}
     return out
 
 

@@ -12,11 +12,15 @@ def summary(raw,final,forced,target,c,rs,adv):
     m=len(target)
     def flat(xs):return max(xs)-min(xs)<=1e-8
     active=sum(m-j for j in forced)
+    if adv and isinstance(adv[0],list):
+        act_adv=sum(abs(adv[i][l])>1e-8 for i,j in enumerate(forced) for l in range(j,m))/active
+    else:
+        act_adv=sum((m-j)*(abs(a)>1e-8) for j,a in zip(forced,adv))/active
     return {'raw_no_prefix':max(depth(x,target) for x in raw)==0,
             'raw_no_target':target not in raw,'final_no_target':target not in final,
             'raw_flat_base':flat(rewards(raw,target,False)), 'final_flat_base':flat(rewards(final,target,False)),
             'raw_flat_actual':flat(rewards(raw,target,c['prefix'])),'final_flat_actual':flat(rs),
-            'active_advantage':sum((m-j)*(abs(a)>1e-8) for j,a in zip(forced,adv))/active,
+            'active_advantage':act_adv,
             'active_tokens':active,'terminal_entries':forced.count(m),'guided_entries':sum(j>0 for j in forced)}
 
 
