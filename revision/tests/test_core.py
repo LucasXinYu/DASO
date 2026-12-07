@@ -95,6 +95,40 @@ class CoreTests(unittest.TestCase):
     def test_upstream_prompt(self):
         r={'history':[('<a_1>','<b_2>','<c_3>')],'target':('<a_3>','<b_2>','<c_1>')}
         self.assertEqual(prompt(r),'### User Input: \nThe user has interacted with items <a_1><b_2><c_3> in chronological order. Can you predict the next possible item that the user may expect?\n\n### Response:\n')
+        self.assertIn('### Instruction:\n',prompt(r,prompt_mode='unified'))
         self.assertNotIn(''.join(r['target']),prompt(r,evaluation=True))
+    def test_v2_level_advantages_invariants(self):
+        # Mixed raw misses (forced=0) + j=1 guided (hits & misses) + j=2 guided (hit & miss).
+        t=('a','b','c')
+        grp=[('x',str(i),'z') for i in range(7)]+[
+            ('a','b','c'),('a','b','w'),('a','q','r'),('a','q','s'),('a','m','n'),
+            ('a','b','c2'),('a','b','c3'),('a','b','c4'),('a','b','c'),
+        ]
+        frc=[0]*7+[1,1,1,1,1,2,2,2,2]
+        for pfx in (True,False):
+            adv=level_advantages(grp,t,frc,prefix=pfx)
+            self.assertEqual(len(adv),16); self.assertTrue(all(len(row)==3 for row in adv))
+            for l in range(3):
+                # 1) Exact zero-mean across active trajectories at every depth (eliminates lv0 negative bias).
+                s=sum(adv[i][l] for i in range(16) if frc[i]<=l)
+                self.assertAlmostEqual(s,0.0,places=6)
+                for i in range(16):
+                    # 2) Forced tokens receive strictly 0.0.
+                    if l<frc[i]: self.assertEqual(adv[i][l],0.0)
+                    # 3) Wrong prefixes/leaves NEVER receive positive advantage.
+                    if grp[i][:l+1]!=t[:l+1]: self.assertLessEqual(adv[i][l],0.0)
+            # 4) All-miss raw lv0 gets exact 0.0 even when guided slots hit (no rank-penalty noise blowup).
+            self.assertTrue(all(adv[i][0]==0.0 for i in range(7)))
+        # With prefix=True, guided leaf hits beat guided leaf misses and j=1 lv1 match beats wrong lv1 sibling.
+        ap=level_advantages(grp,t,frc,prefix=True)
+        self.assertGreater(ap[7][1],0.0); self.assertLess(ap[9][1],0.0)
+        self.assertGreater(ap[15][2],0.0); self.assertLess(ap[12][2],0.0)
+        # All-miss prompt with 1 raw lv0 match rewards lv0 ONLY, never wrong lv1/lv2 leaves.
+        miss_grp=[('a','wrong1','wrong2')]+[('x',str(i),'z') for i in range(15)]
+        am=level_advantages(miss_grp,t,[0]*16,prefix=True)
+        self.assertGreater(am[0][0],0.0); self.assertEqual(am[0][1],0.0); self.assertEqual(am[0][2],0.0)
+        # v2 inventory check.
+        self.assertEqual(len(inventory(suite='acl_v2_check')),16)
+        self.assertEqual(len(inventory(suite='acl_v2_phase1')),32)
 
 if __name__=='__main__':unittest.main()
