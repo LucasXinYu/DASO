@@ -1,17 +1,6 @@
 {
-  "status": "cpu_preflight_running",
-  "node": "g3134",
-  "jobs": {
-    "preflight": "43663596",
-    "gpu": "43663597",
-    "report": "43663613",
-    "replaced_jobs": [
-      "43663403",
-      "43663437",
-      "43663598"
-    ]
-  },
-  "data_audit": "passed",
-  "gpu_acceptance": "not_started",
-  "source_commit": "41ed5ec4ba9f0669b9257db89687351b424271b4"
+  "status": "cpu_preflight_failed",
+  "returncode": 1,
+  "job_id": "43663596",
+  "gpu_acceptance": "not_started"
 }

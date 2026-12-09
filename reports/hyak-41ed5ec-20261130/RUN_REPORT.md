@@ -1,6 +1,6 @@
 # DASO public revision on Hyak: 41ed5ec
 
-**Status: cpu_preflight_running.** Completed scientific training runs: 0/153.
+**Status: cpu_preflight_failed.** Completed scientific training runs: 0/153.
 This is a progress record unless the implemented-public-suite completion file is present.
 No scientific accuracy is claimed before GPU acceptance and complete evaluation.
 
@@ -18,7 +18,7 @@ No scientific accuracy is claimed before GPU acceptance and complete evaluation.
   tested at its unlimited maximum, but all 42 account GPUs were in use; CSE had
   capacity within its quota. Saved checkpoints
   are resumed after a wall-time warning/requeue; capacity or code failures stop.
-- Queue snapshot: `43663597 PENDING (Dependency) 1-00:00:00`.
+- Queue snapshot: `See status.json and Slurm accounting.`.
 - CPU preflight: `not_yet_passed`. GPU acceptance: `not_yet_passed`.
 - Free-space floor: 120 GiB; three hours without workflow log progress also stops
   execution. Neither condition silently reduces the scientific protocol.
